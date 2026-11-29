@@ -37,6 +37,16 @@ python main.py
 
 想直接分享给朋友看界面：在仓库 **Settings → Pages → Build and deployment** 选 `main` 分支 / `root` 目录并保存，稍等片刻即可用 `https://jiaojiaosr4.github.io/kanjiax/` 访问（不带任何第三方域名）。
 
+## 网页应用（双击即用）
+
+不想敲命令？双击根目录的 `启动砍价侠.bat`，会自动启动本地服务并打开浏览器，得到一个能**实时查询**的界面：
+
+- **淘宝搜索**：输入关键词，实时调淘宝联盟 API，出划算度排序 + 最划算推荐
+- **淘宝单品**：输入商品 ID 或链接，实时查详情，出 买 / 等 / 换
+- **京东精选**：切换频道，实时拉京东京粉精选真实商品，出 买 / 等 / 换 + 证据链
+
+凭证仍从 `config.json` 读取，密钥只在本地后端、不暴露到页面。实现为 `web.py`（后端，仅 Python 标准库）+ `web.html`（前端界面）。也可以手动启动：`python web.py`（`--port 9000` 指定端口，`--no-browser` 不自动开浏览器）。
+
 ## 配置联盟 API
 
 复制 `config.example.json` 为 `config.json`，按下面两段填写。**每人用自己的凭证**。
@@ -140,6 +150,11 @@ kanjiax/
 ├── index.html             # 课堂演示页（单文件静态快照，双击即开）
 ├── build_snapshot_decisions.py # 从 Python 规则生成课堂快照的价格建议
 ├── price_history.py       # 淘宝单品到手价的 SQLite 记录
+├── collect_prices.py      # 每日价格采集脚本（读 watchlist.json 清单）
+├── watchlist.json         # 每日采集清单（规格/条件需人工核对）
+├── web.py                 # 本地网页应用后端（实时查询，双击启动）
+├── web.html               # 网页应用前端界面
+├── 启动砍价侠.bat        # 双击一键启动网页应用
 ├── tests/                 # 离线回归测试
 ├── README.md
 └── LICENSE

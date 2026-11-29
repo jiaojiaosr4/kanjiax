@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>砍价侠 KanjiaX · 实时购物决策</title>
+<style>
+  :root {
+    --primary: #0F6E56;
+    --light: #E1F5EE;
+    --coral: #D85A30;
+    --red: #A32D2D;
+    --text: #26261F;
+    --muted: #5F5E5A;
+    --border: #E6E5DF;
+    --bg: #F6F7F5;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+  header { text-align: center; margin-bottom: 24px; }
+  header h1 { font-size: 30px; color: var(--primary); letter-spacing: 1px; }
+  header .slogan { font-size: 13px; color: var(--muted); margin-top: 6px; }
+
+  .tabs { display: flex; gap: 8px; justify-content: center; margin-bottom: 20px; }
+  .tabs button {
+    border: 1px solid var(--border); background: #fff; color: var(--muted);
+    padding: 10px 22px; border-radius: 10px; font-size: 14px; cursor: pointer;
+    transition: all .15s;
+  }
+  .tabs button.active { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; }
+
+  .controls {
+    background: #fff; border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+  }
+  .controls input {
+    flex: 1; min-width: 220px; padding: 11px 14px; border: 1px solid var(--border);
+    border-radius: 10px; font-size: 14px; outline: none;
+  }
+  .controls input:focus { border-color: var(--primary); }
+  .go {
+    background: var(--primary); color: #fff; border: none; padding: 11px 24px;
+    border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .go:hover { opacity: .92; }
+  .ch {
+    border: 1px solid var(--border); background: #fff; color: var(--text);
+    padding: 9px 16px; border-radius: 9px; font-size: 13px; cursor: pointer;
+  }
+  .ch.active { background: var(--light); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+  .hidden { display: none !important; }
+
+  #status {
+    font-size: 13px; color: var(--muted); margin-bottom: 16px; line-height: 1.7;
+  }
+  #status .warn { color: var(--coral); font-weight: 600; }
+  #status .ok { color: var(--primary); }
+
+  .loading {
+    text-align: center; color: var(--muted); padding: 40px; font-size: 14px;
+  }
+  .error {
+    background: #FDF0EC; border: 1px solid #F3C8BC; color: var(--red);
+    padding: 14px 16px; border-radius: 10px; font-size: 14px; margin-bottom: 16px;
+  }
+
+  .card {
+    background: #fff; border: 1px solid var(--border); border-radius: 14px;
+    padding: 24px; margin-bottom: 20px;
+  }
+  .action-badge {
+    color: #fff; padding: 10px 22px; border-radius: 10px; font-size: 22px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .rec-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px;
+  }
+  .rec-title { font-size: 18px; font-weight: 600; }
+  .rec-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .reason {
+    background: var(--light); border-left: 4px solid var(--primary);
+    padding: 12px 16px; border-radius: 8px; margin-bottom: 16px;
+    font-size: 14px; line-height: 1.7;
+  }
+  .top-bar {
+    background: var(--primary); color: #fff; padding: 16px 20px; border-radius: 12px; margin-bottom: 16px;
+  }
+  .top-bar .label { font-size: 12px; opacity: .85; margin-bottom: 4px; }
+  .top-bar .name { font-size: 15px; font-weight: 600; line-height: 1.5; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { background: #F6F7F5; color: var(--muted); padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); font-weight: 600; }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  .p-name { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-img { width: 40px; height: 40px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); vertical-align: middle; }
+  .price { color: var(--primary); font-weight: 600; }
+  .disc { color: var(--coral); }
+  .muted { color: var(--muted); }
+  .section-tip { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.7; }
+
+  .ev-list { list-style: none; padding: 0; }
+  .ev-list li { padding: 6px 0 6px 18px; position: relative; font-size: 13px; line-height: 1.6; }
+  .ev-list li::before { content: "·"; position: absolute; left: 4px; color: var(--primary); font-weight: 700; }
+
+  .item-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .kv { font-size: 13px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+  .kv .k { color: var(--muted); display: inline-block; width: 64px; }
+  .item-img { width: 100%; border-radius: 10px; border: 1px solid var(--border); }
+  .item-link { display: inline-block; margin-top: 10px; color: var(--primary); font-size: 13px; text-decoration: none; }
+  @media (max-width: 640px) { .item-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>砍价侠 KanjiaX</h1>
+    <div class="slogan">输入关键词或选频道，实时决策 买 / 等 / 换 · 数据来自淘宝/京东联盟官方 API</div>
+  </header>
+
+  <div class="tabs">
+    <button data-mode="tbk" class="active">淘宝搜索</button>
+    <button data-mode="item">淘宝单品</button>
+    <button data-mode="jd">京东精选</button>
+  </div>
+
+  <div class="controls" id="ctl-tbk">
+    <input id="tbk-kw" placeholder="输入商品关键词，例如：耳机" />
+    <button class="go" id="tbk-go">搜索</button>
+  </div>
+  <div class="controls hidden" id="ctl-item">
+    <input id="item-id" placeholder="输入淘宝商品 ID 或商品链接" />
+    <button class="go" id="item-go">查询</button>
+  </div>
+  <div class="controls hidden" id="ctl-jd">
+    <span class="muted" style="font-size:13px">频道：</span>
+    <button class="ch active" data-elite="1">1 · 好券</button>
+    <button class="ch" data-elite="2">2 · 京粉精选</button>
+    <button class="ch" data-elite="3">3 · 更多</button>
+    <button class="go" id="jd-go">加载</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="result"></div>
+</div>
+
+<script>
+  const $ = (s) => document.querySelector(s);
+  const ACTION_COLOR = { "买": "#0F6E56", "等": "#D85A30", "换": "#A32D2D" };
+
+  let mode = "tbk";
+  let jdElite = 1;
+
+  function fixImg(u) { if (!u) return ""; return u.startsWith("//") ? "https:" + u : u; }
+  function yuan(v) { return (v == null || v === "") ? "未知" : "¥" + Number(v).toLocaleString("zh-CN", { maximumFractionDigits: 2 }); }
+  function num(v) { return (v == null || v === "") ? "未知" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: 0 }); }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+  async function getJSON(url) {
+    const r = await fetch(url);
+    return r.json();
+  }
+
+  function showLoading() {
+    $("#result").innerHTML = '<div class="loading">正在查询联盟 API，请稍候…</div>';
+  }
+  function showError(msg) {
+    $("#result").innerHTML = '<div class="error">' + esc(msg) + "</div>";
+  }
+
+  // 顶部状态提示：哪些平台凭证已配好
+  async function loadStatus() {
+    try {
+      const s = await getJSON("/api/status");
+      if (!s.ok) return;
+      const bits = [];
+      bits.push('<span class="ok">● 淘宝联盟：' + (s.tbk ? "已配置" : '<span class="warn">未配置</span>') + "</span>");
+      bits.push('<span class="ok">● 京东联盟：' + (s.jd ? "已配置" : '<span class="warn">未配置</span>') + "</span>");
+      $("#status").innerHTML = "凭证状态　" + bits.join("　");
+    } catch (e) { /* 忽略 */ }
+  }
+
+  // Tab 切换
+  document.querySelectorAll(".tabs button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      mode = btn.dataset.mode;
+      document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b === btn));
+      $("#ctl-tbk").classList.toggle("hidden", mode !== "tbk");
+      $("#ctl-item").classList.toggle("hidden", mode !== "item");
+      $("#ctl-jd").classList.toggle("hidden", mode !== "jd");
+      $("#result").innerHTML = "";
+    });
+  });
+
+  // 京东频道选择
+  document.querySelectorAll(".ch").forEach(b => {
+    b.addEventListener("click", () => {
+      jdElite = parseInt(b.dataset.elite, 10);
+      document.querySelectorAll(".ch").forEach(x => x.classList.toggle("active", x === b));
+    });
+  });
+
+  function renderRow(r, idx) {
+    const img = fixImg(r.product && r.product.pict_url);
+    const imgTag = img ? '<img class="p-img" src="' + esc(img) + '" loading="lazy">' : "";
+    return '<tr>' +
+      '<td>' + idx + "</td>" +
+      '<td><div class="p-name">' + imgTag + " " + esc(r.name) + "</div></td>" +
+      '<td>' + yuan(r.price) + "</td>" +
+      '<td class="price">' + yuan(r.coupon_price) + "</td>" +
+      '<td class="disc">' + (r.discount_pct != null ? r.discount_pct + "%" : "") + "</td>" +
+      '<td>' + num(r.volume) + "</td>" +
+      '<td>' + (r.commission_rate != null ? r.commission_rate + "%" : "未知") + "</td>" +
+      '<td class="price">' + r.worth_score + "</td>" +
+      "</tr>";
+  }
+
+  function renderRankTable(result, jd) {
+    const head = jd
+      ? "<th>#</th><th>商品</th><th>标价</th><th>券后</th><th>折扣</th><th>佣金</th><th>30天单</th><th>好评</th><th>划算分</th>"
+      : "<th>#</th><th>商品</th><th>标价</th><th>券后</th><th>折扣</th><th>销量</th><th>佣金</th><th>划算分</th>";
+    const rows = result.ranked.slice(0, 15).map((r, i) => {
+      const img = fixImg(r.product && r.product.pict_url);
+      const imgTag = img ? '<img class="p-img" src="' + esc(img) + '" loading="lazy">' : "";
+      const good = r.product && r.product.good_rate;
+      const extra = jd
+        ? '<td>' + (good != null ? good + "%" : "未知") + "</td>"
+        : "";
+      return '<tr>' +
+        '<td>' + (i + 1) + "</td>" +
+        '<td><div class="p-name">' + imgTag + " " + esc(r.name) + "</div></td>" +
+        '<td>' + yuan(r.price) + "</td>" +
+        '<td class="price">' + yuan(r.coupon_price) + "</td>" +
+        '<td class="disc">' + (r.discount_pct != null ? r.discount_pct + "%" : "") + "</td>" +
+        '<td>' + (r.commission_rate != null ? r.commission_rate + "%" : "未知") + "</td>" +
+        '<td>' + num(r.volume) + "</td>" + extra +
+        '<td class="price">' + r.worth_score + "</td>" +
+        "</tr>";
+    }).join("");
+    return '<div class="card">' +
+      '<div style="font-size:15px;font-weight:600;margin-bottom:12px">' + esc(result.keyword) +
+      " · 共 " + result.total + " 件 · " + result.unranked + " 件价格不完整未计入排名</div>" +
+      '<table><thead><tr>' + head + "</tr></thead><tbody>" + rows + "</tbody></table>" +
+      '<div class="section-tip">划算分 = 券后折扣 × 60% + 销量归一化得分 × 40%</div>' +
+      "</div>";
+  }
+
+  function renderTbk(data) {
+    let html = "";
+    if (data.recommendation) {
+      html += '<div class="top-bar"><div class="label">最划算推荐 · 划算分 ' + data.recommendation.worth_score + "</div>" +
+        '<div class="name">' + esc(data.recommendation.headline) + "</div></div>";
+    }
+    html += renderRankTable(data, false);
+    $("#result").innerHTML = html;
+  }
+
+  function renderItem(data) {
+    const p = data.product;
+    const d = data.decision;
+    const color = ACTION_COLOR[d.action] || "#8A8A85";
+    const img = fixImg(p.pict_url);
+    const link = fixImg(p.url);
+    const html =
+      '<div class="card">' +
+      '<div class="rec-head"><div><div class="rec-title">' + esc(p.name) + "</div>" +
+      '<div class="rec-sub">淘宝 · ' + esc(p.nick || p.brand || "") + "</div></div>" +
+      '<div class="action-badge" style="background:' + color + '">' + esc(d.action) + "</div></div>" +
+      '<div class="reason" style="border-left-color:' + color + '">' + esc(d.reason) + "</div>" +
+      '<div class="item-grid">' +
+      "<div>" +
+      '<div class="kv"><span class="k">原价</span><span style="text-decoration:line-through;color:var(--muted)">' + yuan(p.price) + "</span></div>" +
+      '<div class="kv"><span class="k">到手价</span><span class="price" style="font-size:16px">' + yuan(p.coupon_price) + "</span></div>" +
+      '<div class="kv"><span class="k">折扣</span><span class="disc">' + (d && d.action === "资料不足" ? "未知" : ((p.price != null && p.coupon_price != null) ? Math.max(0, 100 * (p.price - p.coupon_price) / p.price).toFixed(1) + "%" : "未知")) + "</span></div>" +
+      '<div class="kv"><span class="k">销量</span>' + num(p.volume) + "</div>" +
+      "</div>" +
+      "<div>" + (img ? '<img class="item-img" src="' + esc(img) + '">' : "") +
+      (link ? '<a class="item-link" href="' + esc(link) + '" target="_blank" rel="noopener">查看淘宝商品页 →</a>' : "") +
+      "</div></div></div>";
+    $("#result").innerHTML = html;
+  }
+
+  function renderJd(data) {
+    let html = "";
+    if (data.decision) {
+      const d = data.decision;
+      const color = ACTION_COLOR[d.action] || "#8A8A85";
+      const top = data.top;
+      const img = fixImg(top.product && top.product.pict_url);
+      html += '<div class="top-bar"><div class="label">最划算 · 划算分 ' + top.worth_score + " · " + esc(data.keyword) + "</div>" +
+        '<div class="name">' + esc(top.name) + "</div></div>";
+      html += '<div class="card">' +
+        '<div class="rec-head">' +
+        '<div style="display:flex;align-items:center;gap:14px">' +
+        (img ? '<img class="p-img" style="width:56px;height:56px" src="' + esc(img) + '">' : "") +
+        '<div class="rec-title" style="font-size:16px">' + esc(top.name) + "</div></div>" +
+        '<div class="action-badge" style="background:' + color + '">' + esc(d.action) + "</div></div>" +
+        '<div class="reason" style="border-left-color:' + color + '">' + esc(d.reason) + "</div>" +
+        '<div style="font-size:13px;font-weight:600;color:var(--primary);margin-bottom:8px">证据链（全部来自京东联盟接口真实字段）</div>' +
+        '<ul class="ev-list">' + data.evidence.map(e => "<li>" + esc(e) + "</li>").join("") + "</ul>" +
+        "</div>";
+    } else {
+      html += '<div class="card">本频道返回 ' + data.total + " 件商品，均缺少标价或到手价，暂无法推荐。</div>";
+    }
+    html += renderRankTable(data, true);
+    $("#result").innerHTML = html;
+  }
+
+  function bindGo(btn, fn) {
+    btn.addEventListener("click", async () => {
+      showLoading();
+      try {
+        const res = await fn();
+        if (res.ok) { /* 由各渲染函数处理 */ } else { showError(res.error); }
+      } catch (e) { showError("请求失败：" + e.message); }
+    });
+  }
+
+  bindGo($("#tbk-go"), async () => {
+    const kw = $("#tbk-kw").value.trim();
+    if (!kw) { showError("请输入搜索关键词"); return { ok: false }; }
+    const res = await getJSON("/api/tbk?kw=" + encodeURIComponent(kw));
+    if (res.ok) renderTbk(res.data); else showError(res.error);
+    return res;
+  });
+
+  bindGo($("#item-go"), async () => {
+    const id = $("#item-id").value.trim();
+    if (!id) { showError("请输入淘宝商品 ID 或链接"); return { ok: false }; }
+    const res = await getJSON("/api/item?id=" + encodeURIComponent(id));
+    if (res.ok) renderItem(res.data); else showError(res.error);
+    return res;
+  });
+
+  bindGo($("#jd-go"), async () => {
+    const res = await getJSON("/api/jd?elite=" + jdElite);
+    if (res.ok) renderJd(res.data); else showError(res.error);
+    return res;
+  });
+
+  // 回车触发
+  $("#tbk-kw").addEventListener("keydown", e => { if (e.key === "Enter") $("#tbk-go").click(); });
+  $("#item-id").addEventListener("keydown", e => { if (e.key === "Enter") $("#item-go").click(); });
+
+  loadStatus();
+</script>
+</body>
+</html>
