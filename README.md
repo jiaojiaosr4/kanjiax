@@ -175,6 +175,50 @@ python -m unittest discover -s tests
 
 测试使用模拟 API 响应和临时数据库，无需联盟凭证。安装 Node.js 后可额外运行课堂页与 Python 的评分一致性检查。可运行 `python build_snapshot_decisions.py --check` 检查快照决策是否需要更新。
 
+## 每日采集
+
+`collect_prices.py` 读取 `watchlist.json` 清单，逐个调用淘宝联盟单品接口，把当日到手价写入本地 `price_history.sqlite3`，用于积累可比历史价（至少 3 天）。
+
+### 填写 watchlist.json
+
+清单里每个商品的 `specification`（型号/规格/套餐）和 `eligibility`（优惠资格/适用条件）**必须人工核对后填写，不能凭空编**。两个字段都留空时，当日记录仍会保存，但不会进入可比序列：
+
+```json
+[
+  {"item_id": "商品ID", "name": "商品名", "specification": "", "eligibility": ""}
+]
+```
+
+核对好一个商品后，填上相同条件（例如）：
+
+```json
+{"item_id": "商品ID", "name": "商品名", "specification": "型号A 黑色 单机", "eligibility": "普通用户 满299减50"}
+```
+
+`specification` 与 `eligibility` 必须**同时填写或同时留空**，只填一个会被当作失败。两个都填的商品，其记录进入可比序列，连续记录 3 天后，`main.py --item ... --track-price --price-spec ... --price-eligibility ...` 才会启用历史价信号。
+
+### 用法
+
+```bash
+python collect_prices.py --dry-run         # 只打印清单与核对状态，不联网、不写库
+python collect_prices.py                   # 采集清单内全部商品并记录价格
+python collect_prices.py --db 路径         # 指定数据库文件（测试用）
+python collect_prices.py --watchlist 路径  # 指定清单文件
+```
+
+采集过程不会覆盖当前目录的 `report.html`。单个商品查询失败会打印原因并继续采集其余商品，结束时汇总成功/失败数。
+
+### 用 Windows 任务计划程序每天 10:00 自动运行
+
+1. 按 `Win + R` 输入 `taskschd.msc`，打开「任务计划程序」
+2. 右侧「创建任务」，名称填「砍价侠每日采集」，勾选「不管用户是否登录都要运行」
+3. 「触发器」新建，设为「每天」，开始时间 `10:00`
+4. 「操作」新建，操作选「启动程序」：
+   - 程序/脚本：`python`
+   - 添加参数：`collect_prices.py`
+   - 起始于：仓库目录的绝对路径（按本机实际路径修改，如 `D:\WorkBuddy产物\kanjiax`）
+5. 确定后，每天 10:00 会用当前目录的 `config.json` 凭证自动采集并写库
+
 ## 团队协作流程
 
 推荐工具：**GitHub Desktop + VS Code**，仓库 `main` 分支为主干。
