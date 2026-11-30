@@ -9,7 +9,7 @@ from engine import taobao_price_decision
 
 DATA_PREFIX = "const DATA = "
 DECISIONS_PREFIX = "const SNAPSHOT_DECISIONS = "
-PAGE = Path(__file__).with_name("index.html")
+PAGE = Path(__file__).with_name("classroom.html")
 
 
 def render_snapshot(page):

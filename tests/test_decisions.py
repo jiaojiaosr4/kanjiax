@@ -253,7 +253,7 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual([row["price"] for row in unknown], [50, 90])
 
     def test_snapshot_decisions_match_single_item_cli(self):
-        page = (Path(__file__).resolve().parents[1] / "index.html").read_text(encoding="utf-8")
+        page = (Path(__file__).resolve().parents[1] / "classroom.html").read_text(encoding="utf-8")
         self.assertTrue(render_snapshot(page) == page, "课堂页里的建议需要重新生成")
         lines = page.splitlines()
         data = next(line for line in lines if line.startswith(DATA_PREFIX))
@@ -273,7 +273,7 @@ class DecisionTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 校验课堂页评分")
     def test_classroom_and_python_use_identical_snapshot_ranking(self):
-        path = Path(__file__).resolve().parents[1] / "index.html"
+        path = Path(__file__).resolve().parents[1] / "classroom.html"
         script = r"""
 const fs = require("node:fs");
 const vm = require("node:vm");

@@ -167,7 +167,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         if path in ("/", "/index.html"):
-            self._serve_html()
+            self._serve_html("index.html")
+            return
+        if path in ("/live", "/web.html"):
+            self._serve_html("web.html")
             return
         handler = ROUTES.get(path)
         if handler is None:
@@ -186,8 +189,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _serve_html(self):
-        page = Path(__file__).with_name("web.html").read_text(encoding="utf-8")
+    def _serve_html(self, filename):
+        page = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+        if filename == "index.html":
+            page = page.replace("<body>", "<body data-local-api>", 1)
         body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
