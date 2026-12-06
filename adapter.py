@@ -145,7 +145,7 @@ class TbkAdapter:
       TBK_ADZONE_ID   推广位 ID（PID 末段，如 mm_xxx_xxx_123 中的 123）
     """
 
-    GATEWAY = "https://gw.api.taobao.com/router/rest"
+    GATEWAY = "https://eco.taobao.com/router/rest"
 
     def __init__(self, app_key=None, app_secret=None, adzone_id=None):
         self.app_key = app_key
