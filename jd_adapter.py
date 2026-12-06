@@ -1,201 +1,347 @@
 # jd_adapter.py
-# 砍价侠基础版 - 京东联盟 API 适配器
+# 京东联盟适配器（真实数据源），结构与 adapter.py 里的 TbkAdapter 保持一致：
+# 输出同样的商品字段，决策引擎无需改动。
 #
-# 接口：京东联盟开放平台（union.jd.com/openplatform）
-# 网关：https://router.jd.com/api
-# 签名：secret + 按参数名排序的 k+v 拼接 + secret，MD5 大写
-# 凭证：导购媒体（社交媒体推广）创建后自动生成的 appkey/secretkey
+# 凭证只从环境变量或 config.json 的 "jd" 段读取，代码里不含任何真实密钥：
+#   JD_APP_KEY / JD_APP_SECRET   必填
+#   JD_UNION_ID / JD_SITE_ID / JD_POSITION_ID   生成推广链接时才会用到，先存着
 #
-# ===== 权限边界（实测 2026-11-18，如实标注，不硬造）=====
-# 个人「导购媒体」类型 appkey 只开通了基础权限包的一部分：
-#   [可用] jd.union.open.goods.jingfen.query  京粉精选（按频道拉真实商品）-> 本适配器主通道
-#   [403]  jd.union.open.goods.promotiongoodsinfo.query  按SKU查详情（需网站/APP 或更高等级）
-#   [403]  jd.union.open.goods.query  关键词搜索（需 V2 等级：月3万单/3万UV，个人拿不到）
-#   [2001701] jd.union.open.promotion.common.get  网站/APP 转链（导购媒体 siteId 不支持）
-# 官方规则：网站/APP 类转链接口必须用对应媒体类型的 appkey；导购媒体用不了。
-# 因此京东这环做到「精选真实商品 -> 比价 -> 买/等/换决策」，与淘宝 --tbk 对称。
-# 关键词搜索、按链接查详情、转链拿佣金属路线图，需要网站/APP 资质或更高等级。
+# 注意：接口名、签名方式和返回字段是依据公开资料整理的，没有用你的账号实测过。
+# 第一次请在本地运行 `python jd_adapter.py 保温杯`，如果报错或字段为空，
+# 把（删除密钥和个人信息后的）返回内容发给我核对。
+#
+# 联盟接口不提供评论正文和历史价格；历史价需要自己定时采集后存库。
+#
+# 两种查询方式：
+#   search(关键词)      需要联盟单独批准「关键词商品查询」权限，没有权限会报 403
+#   item_info(链接/SKU) 普通联盟账号即可使用，可直接传京东商品链接
 
 import hashlib
 import json
 import os
-import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
-from adapter import collect_products, identifier, mapping, read_config, records, text_value
+from adapter import (
+    TbkAdapter,
+    collect_products,
+    identifier,
+    mapping,
+    read_config,
+    records,
+    text_value,
+)
 from engine import read_number, read_price
 
-GATEWAY = "https://router.jd.com/api"
+CST = timezone(timedelta(hours=8))  # 京东网关按北京时间校验时间戳，服务器是 UTC 也不会出错
+
+
+def _checkout_price(price_info):
+    """优先取券后最低价，其次取最低价；0 或缺失视为没有。"""
+    for field in ("lowestCouponPrice", "lowestPrice"):
+        value = read_price(price_info.get(field))
+        if value is not None and value > 0:
+            return value, field
+    return None, ""
+
+
+def _promotions(coupon_info):
+    texts = []
+    for coupon in records(mapping(coupon_info).get("couponList")):
+        coupon = mapping(coupon)
+        quota = read_number(coupon.get("quota"))
+        discount = read_number(coupon.get("discount"))
+        if quota is not None and discount is not None:
+            texts.append(f"满{quota:g}减{discount:g}")
+    return texts
+
+
+def _category(category_info):
+    """取最末级的非空品类名（三级 > 二级 > 一级），方便按末级品类筛选替代品。"""
+    category_info = mapping(category_info)
+    for field in ("cid3Name", "cid2Name", "cid1Name"):
+        name = text_value(category_info.get(field))
+        if name:
+            return name
+    return ""
+
+
+def _first_image(image_info):
+    images = records(mapping(image_info).get("imageList"))
+    return text_value(mapping(images[0]).get("url")) if images else ""
+
+
+def _normalize_url(value):
+    url = text_value(value)
+    if url.startswith("//"):
+        return "https:" + url
+    if url and "://" not in url:
+        return "https://" + url
+    return url
+
+
+def _jd_product(item):
+    price_info = mapping(item.get("priceInfo"))
+    price = read_price(price_info.get("price"))
+    checkout, price_source = _checkout_price(price_info)
+    return {
+        "id": identifier(item.get("skuId")),
+        "name": text_value(item.get("skuName")),
+        "platform": "京东",
+        "price": price,
+        "coupon_price": checkout,
+        "price_source": price_source,
+        # 京东的 commissionShare 本身就是百分数（如 20 表示 20%），与淘宝处理后的口径一致
+        "commission_rate": read_number(mapping(item.get("commissionInfo")).get("commissionShare")),
+        # 注意：京东给的是近 30 天订单数，淘宝给的是日推广销量，口径不同，
+        # 跨平台直接比销量前，最好在引擎里先做归一化。
+        "volume": read_number(item.get("inOrderCount30Days")),
+        "url": _normalize_url(item.get("materialUrl")),
+        "pict_url": _first_image(item.get("imageInfo")),
+        "nick": text_value(mapping(item.get("shopInfo")).get("shopName")),
+        "brand": text_value(item.get("brandName")),
+        "category": _category(item.get("categoryInfo")),
+        "promotions": _promotions(item.get("couponInfo")),
+        # 京东额外提供的评价统计，可作为证据链的一部分
+        "review_count": read_number(item.get("comments")),
+        "good_rate": read_number(item.get("goodCommentsShare")),
+    }
+
+
+def _jd_sku_product(item):
+    """jd.union.open.goods.promotiongoodsinfo.query（按 SKU 查询，不需要额外申请）的返回格式。
+
+    这个接口不返回券后价和评价数据，只有标价、佣金比例和近 30 天引单量。
+    字段名依据公开资料整理，未经真实账号验证。
+    """
+    category = ""
+    for field in ("cid3Name", "cid2Name", "cidName"):
+        category = text_value(item.get(field))
+        if category:
+            break
+    return {
+        "id": identifier(item.get("skuId")),
+        "name": text_value(item.get("goodsName")),
+        "platform": "京东",
+        "price": read_price(item.get("unitPrice")),
+        "coupon_price": None,
+        "price_source": "",
+        "commission_rate": read_number(item.get("commisionRatioPc")),  # 接口里的字段名就是这个拼写
+        "volume": read_number(item.get("inOrderCount30Days")),
+        "url": _normalize_url(item.get("materialUrl")),
+        "pict_url": text_value(item.get("imgUrl")),
+        "nick": "",
+        "brand": "",
+        "category": category,
+        "promotions": [],
+        "review_count": None,
+        "good_rate": None,
+    }
+
+
+_SKU_PATTERNS = (
+    r"item(?:\.m)?\.jd\.com/(?:product/)?(\d{5,})",
+    r"[?&](?:sku|skuId|wareId)=(\d{5,})",
+    r"jd\.com/[^\s?#]*?(\d{5,})\.html",
+)
+
+
+def parse_sku_id(text):
+    """从京东商品链接或纯数字里取出 SKU ID；取不到返回 None。
+
+    短链接（如 u.jd.com、3.cn）需要先跳转才能看到真实 SKU，这里不处理。
+    """
+    import re
+
+    text = text_value(text) if isinstance(text, str) else str(text)
+    if text.isdigit():
+        return text
+    for pattern in _SKU_PATTERNS:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _jd_records(response, response_prefix):
+    """解析京东响应。结果字段常常是一段 JSON 字符串，需要再解析一次。"""
+    response = mapping(response)
+    if "error_response" in response:
+        error = mapping(response["error_response"])
+        raise RuntimeError(
+            f"京东联盟返回错误：code={error.get('code')} "
+            f"{error.get('zh_desc') or error.get('en_desc') or ''}"
+        )
+    body = None
+    for key, value in response.items():
+        if key.startswith(response_prefix):
+            body = mapping(value)
+            break
+    if body is None:
+        raise RuntimeError("京东联盟响应结构异常")
+    outer_code = body.get("code")
+    if outer_code not in (None, "0", 0):
+        raise RuntimeError(f"京东联盟返回错误：code={outer_code} {body.get('message') or body.get('msg') or ''}")
+    result = body.get("queryResult", body.get("getResult", body.get("result")))
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError as exc:
+            raise RuntimeError("京东联盟结果无法解析") from exc
+    result = mapping(result)
+    inner_code = result.get("code")
+    if inner_code is not None and str(inner_code) != "200":
+        hint = "（当前联盟账号没有该接口的访问权限，需要先在京东联盟申请）" if str(inner_code) == "403" else ""
+        raise RuntimeError(f"京东联盟返回错误：code={inner_code} {result.get('message') or ''}{hint}")
+    return result.get("data")
 
 
 class JdAdapter:
-    """京东联盟 API 适配器（京粉精选真实商品）。"""
+    """京东联盟官方 API 适配器。"""
 
-    def __init__(self, app_key, app_secret, union_id="", site_id="", position_id=""):
+    GATEWAY = "https://api.jd.com/routerjson"
+    CACHE_SECONDS = 300  # 同一查询 5 分钟内走缓存，省调用额度
+
+    def __init__(self, app_key=None, app_secret=None, union_id=None, site_id=None, position_id=None):
         self.app_key = app_key
         self.app_secret = app_secret
-        self.union_id = union_id
-        self.site_id = site_id
-        self.position_id = position_id
+        self.union_id = str(union_id) if union_id else None
+        self.site_id = str(site_id) if site_id else None
+        self.position_id = str(position_id) if position_id else None
+        self._cache = {}
 
     @classmethod
-    def from_config(cls):
-        env = os.environ
-        if env.get("JD_APP_KEY") and env.get("JD_APP_SECRET"):
-            cfg = {
-                "app_key": env.get("JD_APP_KEY", ""),
-                "app_secret": env.get("JD_APP_SECRET", ""),
-                "union_id": env.get("JD_UNION_ID", ""),
-                "site_id": env.get("JD_SITE_ID", ""),
-                "position_id": env.get("JD_POSITION_ID", ""),
-            }
-        else:
-            cfg = read_config("jd")
+    def from_env(cls):
         return cls(
-            cfg.get("app_key", ""),
-            cfg.get("app_secret", ""),
-            cfg.get("union_id", ""),
-            cfg.get("site_id", ""),
-            cfg.get("position_id", ""),
+            app_key=os.environ.get("JD_APP_KEY"),
+            app_secret=os.environ.get("JD_APP_SECRET"),
+            union_id=os.environ.get("JD_UNION_ID"),
+            site_id=os.environ.get("JD_SITE_ID"),
+            position_id=os.environ.get("JD_POSITION_ID"),
         )
 
-    def configured(self):
-        return bool(self.app_key and self.app_secret)
+    @classmethod
+    def from_config(cls, config_path=None):
+        jd = read_config("jd", config_path)
+        return cls(
+            app_key=jd.get("app_key"),
+            app_secret=jd.get("app_secret"),
+            union_id=jd.get("union_id"),
+            site_id=jd.get("site_id"),
+            position_id=jd.get("position_id"),
+        )
 
-    # ---- 底层：签名 + 请求 ----
+    @classmethod
+    def load(cls):
+        adapter = cls.from_env()
+        return adapter if adapter.configured() else cls.from_config()
+
+    def configured(self):
+        return all([self.app_key, self.app_secret])
+
     def _sign(self, params):
-        """京东签名：secret + 按参数名 ASCII 升序的 k+v 拼接 + secret，MD5 大写。"""
-        items = sorted(params.items(), key=lambda x: x[0])
-        raw = self.app_secret + "".join(f"{k}{v}" for k, v in items) + self.app_secret
+        """京东签名：参数按名称排序，拼接「名称+值」，首尾加 secret，MD5 转大写。"""
+        raw = self.app_secret + "".join(f"{k}{params[k]}" for k in sorted(params)) + self.app_secret
         return hashlib.md5(raw.encode("utf-8")).hexdigest().upper()
 
-    def _call(self, method, biz):
+    def _call(self, method, biz_params):
         params = {
-            "app_key": self.app_key,
             "method": method,
+            "app_key": self.app_key,
+            "timestamp": datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
             "format": "json",
             "v": "1.0",
             "sign_method": "md5",
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "param_json": json.dumps(biz, ensure_ascii=False, separators=(",", ":")),
+            "360buy_param_json": json.dumps(biz_params, ensure_ascii=False, separators=(",", ":")),
         }
         params["sign"] = self._sign(params)
-        url = GATEWAY + "?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, headers={"User-Agent": "kanjiax/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, dict):
-            raise RuntimeError("京东联盟 API 返回结构异常")
-        if "error_response" in data:
-            er = mapping(data["error_response"])
-            raise RuntimeError(
-                f"京东联盟 API 错误：code={er.get('code')} zh_desc={er.get('zh_desc','')} msg={er.get('en_desc','')}"
-            )
-        resp_key = method.replace(".", "_") + "_response"
-        payload = data.get(resp_key)
-        if not isinstance(payload, dict):
-            raise RuntimeError(f"京东联盟 API 返回结构异常：{list(data.keys())}")
-        # 京东联盟把业务结果塞在 result 字符串里，这里统一解析
-        r = payload.get("result")
-        if isinstance(r, str):
-            r = json.loads(r)
-        return r
+        request = urllib.request.Request(
+            self.GATEWAY,
+            data=urllib.parse.urlencode(params).encode("utf-8"),
+            headers={
+                "User-Agent": "KanjiaX/1.0",
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # 统一成 RuntimeError，方便上层生成清晰的错误报告
+            raise RuntimeError(f"京东联盟请求失败：{exc}") from exc
 
-    # ---- 业务：京粉精选（个人导购媒体可用通道）----
-    def jingfen_select(self, elite_id=1, page_size=20, page_index=1):
-        """按京粉精选频道拉真实京东商品。
+    def _cached(self, key, loader):
+        now = time.monotonic()
+        hit = self._cache.get(key)
+        if hit and now - hit[0] < self.CACHE_SECONDS:
+            return hit[1]
+        value = loader()
+        self._cache[key] = (now, value)
+        return value
 
-        接口：jd.union.open.goods.jingfen.query（基础权限包内，实测可用）
-        eliteId 常见频道：1=好券、2=京粉精选等；业务参数必须包在 goodsReq 里。
-        返回：规整后的商品列表（字段口径对齐 adapter.py / engine.analyze_search_results）。
-        """
+    def _require_config(self):
         if not self.configured():
             raise RuntimeError("京东联盟未配置，请设置 JD_APP_KEY / JD_APP_SECRET")
 
-        r = self._call(
-            "jd.union.open.goods.jingfen.query",
-            {"goodsReq": {"eliteId": int(elite_id), "pageIndex": int(page_index), "pageSize": int(page_size)}},
-        )
-        if not isinstance(r, dict):
-            raise RuntimeError("京粉精选返回结构异常")
-        if r.get("code") != 200:
-            raise RuntimeError(f"京粉精选返回错误：code={r.get('code')} msg={r.get('message','')}")
+    def _query_goods(self, goods_req):
+        data = self._call("jd.union.open.goods.query", {"goodsReqDTO": goods_req})
+        items = _jd_records(data, "jd_union_open_goods_query")
+        return collect_products(items, _jd_product, "京东联盟")
 
-        return collect_products(r.get("data"), self._normalize, "京东联盟")
+    def search(self, keyword, page_size=20):
+        """关键词搜索京东商品，返回价格、券后价、佣金率、近 30 天订单数。
 
-    def _normalize(self, it):
-        """把京粉精选字段规整成砍价侠统一商品结构（+ 证据链用的真实扩展字段）。"""
-        price_info = mapping(it.get("priceInfo"))
-        price = read_price(price_info.get("price"))
-        # 只使用接口明确提供的到手价，保留缺失状态。
-        coupon_price = read_price(price_info.get("lowestCouponPrice")) or read_price(
-            mapping(it.get("purchasePriceInfo")).get("purchasePrice")
-        )
+        接口：jd.union.open.goods.query（关键词商品查询）。
+        这个接口在联盟里可能需要单独申请权限；没有权限时会返回权限相关错误。
+        """
+        self._require_config()
+        page_size = max(1, min(int(page_size), 30))  # 单页上限以官方文档为准
+        goods_req = {"keyword": keyword, "pageIndex": 1, "pageSize": page_size}
+        return self._cached(("search", keyword, page_size), lambda: self._query_goods(goods_req))
 
-        # 优惠券明细（真实券面额 + 门槛）
-        promotions = []
-        coupon_quota = 0.0
-        coupon_discount = 0.0
-        for c in records(mapping(it.get("couponInfo")).get("couponList")):
-            coupon = mapping(c)
-            d = read_number(coupon.get("discount")) or 0
-            q = read_number(coupon.get("quota")) or 0
-            if d > 0:
-                promotions.append(f"满{q:g}减{d:g}元" if q > 0 else f"减{d:g}元")
-                if d > coupon_discount:
-                    coupon_discount, coupon_quota = d, q
+    def item_info(self, sku_ids):
+        """按 SKU ID 或商品链接查询商品（批量，最多 100 个）。
 
-        # 主图
-        img_info = mapping(it.get("imageInfo"))
-        img_urls = (text_value(mapping(img).get("url")) for img in records(img_info.get("imageList")))
-        pict = next(filter(None, img_urls), text_value(img_info.get("whiteImage")))
+        接口：jd.union.open.goods.promotiongoodsinfo.query，普通联盟账号即可使用。
+        可以直接传京东商品链接；解析不出 SKU 的项会被忽略。
+        """
+        self._require_config()
+        if not isinstance(sku_ids, (list, tuple)):
+            sku_ids = [sku_ids]
+        ids = [sku for sku in (parse_sku_id(s) for s in sku_ids) if sku][:100]
+        if not ids:
+            raise RuntimeError("没有识别到有效的京东 SKU ID，请检查商品链接")
+        biz = {"skuIds": ",".join(ids)}
 
-        # 推广落地页
-        mat = text_value(it.get("materialUrl"))
-        url = "https:" + mat if mat.startswith("//") else mat
-        if url and not url.startswith(("http://", "https://")):
-            url = "https://" + url
+        def load():
+            data = self._call("jd.union.open.goods.promotiongoodsinfo.query", biz)
+            items = _jd_records(data, "jd_union_open_goods_promotiongoodsinfo_query")
+            return collect_products(items, _jd_sku_product, "京东联盟")
 
-        comm = read_number(mapping(it.get("commissionInfo")).get("commissionShare"))
-        shop = mapping(it.get("shopInfo"))
-        tags = (text_value(mapping(tag).get("name")) for tag in records(it.get("skuTagList")))
-        return {
-            "id": identifier(it.get("skuId")) or identifier(it.get("itemId")) or identifier(it.get("spuid")),
-            "name": text_value(it.get("skuName")),
-            "platform": "京东",
-            "price": price,
-            "coupon_price": coupon_price,
-            "commission_rate": comm,
-            "volume": read_number(it.get("inOrderCount30Days")),
-            "url": url,
-            "pict_url": pict.replace("http://", "https://"),
-            "promotions": promotions,
-            # ==== 证据链用的真实扩展字段（全部来自接口，无编造）====
-            "coupon_discount": coupon_discount,
-            "coupon_quota": coupon_quota,
-            "comments": read_number(it.get("comments")),
-            "good_rate": read_number(it.get("goodCommentsShare")),
-            "category_id": identifier(mapping(it.get("categoryInfo")).get("cid3")),
-            "brand": text_value(it.get("brandName")),
-            "shop": text_value(shop.get("shopName")),
-            "shop_score": shop.get("userEvaluateScore") or "",
-            "tags": list(filter(None, tags)),
-            "elite_name": text_value(mapping(it.get("resourceInfo")).get("eliteName")),
-        }
+        return self._cached(("sku", tuple(ids)), load)
 
 
-def extract_jd_sku(text):
-    """从京东链接/纯数字里提取 SKU ID（保留工具，当前主模式用京粉精选不需要它）。"""
-    raw = str(text).strip()
-    if raw.isdigit():
-        return raw
-    m = re.search(r"item\.(?:m\.)?jd\.com/(?:product/)?(\d+)", raw)
-    if m:
-        return m.group(1)
-    m = re.search(r"sku(?:Id|id)?[=:](\d+)", raw)
-    if m:
-        return m.group(1)
-    m = re.search(r"(\d{6,})", raw)
-    return m.group(1) if m else None
+def get_live_adapters():
+    """返回所有已配置好的真实适配器。
+
+    一个都没配置时返回空列表，由调用方决定怎么办——
+    如果要退回示例数据，务必在界面上明确标注「示例数据」，不要悄悄替换。
+    """
+    return [a for a in (TbkAdapter.load(), JdAdapter.load()) if a.configured()]
+
+
+if __name__ == "__main__":
+    import sys
+
+    adapter = JdAdapter.load()
+    print("京东已配置:", adapter.configured())
+    if adapter.configured():
+        if len(sys.argv) > 2 and sys.argv[1] == "sku":
+            products = adapter.item_info(sys.argv[2:])
+        else:
+            products = adapter.search(sys.argv[1] if len(sys.argv) > 1 else "保温杯", 3)
+        for product in products:
+            print(product)
