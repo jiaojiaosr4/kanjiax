@@ -221,7 +221,7 @@ def main(argv=None):
     print("关闭本窗口或按 Ctrl+C 停止。")
     print("=" * 52)
     if open_browser:
-        webbrowser.open(url)
+        webbrowser.open(url + "/live")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
