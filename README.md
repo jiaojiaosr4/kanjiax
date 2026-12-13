@@ -53,6 +53,18 @@ python main.py
 
 凭证仍从 `config.json` 读取，密钥只在本地后端、不暴露到页面。实现为 `web.py`（后端，仅 Python 标准库）+ `web.html`（前端界面）。也可以手动启动：`python web.py`（`--port 9000` 指定端口，`--no-browser` 不自动开浏览器）。
 
+## 公网部署（Vercel，真实 API 线上版）
+
+项目根目录已包含 `vercel.json` 与 `api/` 下的无依赖 Python Serverless 接口（`/api/status`、`/api/tbk`、`/api/item`、`/api/jd`）。部署后，首页工作台 `index.html` 会自动探测并接入真实淘宝 / 京东联盟数据，密钥全部保存在 Vercel 环境变量中，不会暴露到浏览器。
+
+1. 打开 [Vercel](https://vercel.com) → **Add New → Project** → 导入 `jiaojiaosr4/kanjiax`
+2. 在 **Settings → Environment Variables** 中添加凭证（按需填写）：
+   - 淘宝联盟：`TBK_APP_KEY`、`TBK_APP_SECRET`、`TBK_ADZONE_ID`
+   - 京东联盟：`JD_APP_KEY`、`JD_APP_SECRET`（可选：`JD_UNION_ID`、`JD_SITE_ID`、`JD_POSITION_ID`）
+3. 点击 **Deploy**，部署完成后即可通过分配的 HTTPS 域名直接访问真实网页（手机、电脑通用）
+
+> **持久化边界**：Vercel Serverless 为无状态只读文件系统，实时搜索 / 单品详情 / 京粉精选直接可用；`watchlist.json` 与 `price_history.sqlite3` 每日采集目前仍在本地 `python web.py` 或 `collect_prices.py` 中运行。
+
 ## 配置联盟 API
 
 复制 `config.example.json` 为 `config.json`，按下面两段填写。**每人用自己的凭证**。

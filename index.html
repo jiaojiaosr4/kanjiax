@@ -44,9 +44,90 @@ const platform=p=>p==='tb'?'淘宝':'京东',pvalid=p=>p==='tb'?'tb':'jd';
 function href(page,params={}){return '#'+page+'?'+new URLSearchParams(params).toString()}
 function go(page,params={}){const h=href(page,params);if(location.hash===h)render();else location.hash=h}
 function imageOf(i,cls=''){return '<img class="'+cls+'" src="'+IMAGES[catalog[i][0]]+'" alt="'+esc(catalog[i][1]+' '+catalog[i][2])+'">'}
+function fixLiveImg(u){if(!u)return '';return u.startsWith('//')?'https:'+u:u}
+function liveActionKey(a){return a==='买'?'buy':a==='等'?'wait':a==='换'?'swap':'pending'}
+function isTaobaoItemInput(raw){const s=String(raw||'').trim();if(!s)return false;try{const u=new URL(s);if(/(^|\.)(taobao|tmall)\.(com|hk)$/i.test(u.hostname)&&u.searchParams.get('id'))return true}catch{}return /^\d{6,}$/.test(s)}
+function liveBadgeHTML(){
+ if(!apiStatus.checked)return '<span class="sample">检测中</span>';
+ if(!apiStatus.available)return '<span class="sample">离线示例</span>';
+ if(apiStatus.tbk&&apiStatus.jd)return '<span class="sample" style="background:#e6f3e6;color:#245b40;border-color:#bfe3b4">真实联盟数据</span>';
+ if(apiStatus.tbk)return '<span class="sample" style="background:#e6f3e6;color:#245b40;border-color:#bfe3b4">淘宝已接入</span>';
+ if(apiStatus.jd)return '<span class="sample" style="background:#e6f3e6;color:#245b40;border-color:#bfe3b4">京东已接入</span>';
+ return '<span class="sample">未配置凭证</span>';
+}
+let apiStatus={checked:false,available:false,tbk:false,jd:false};
+let liveState={mode:null,query:'',platform:'tb',elite:1,items:[],item:null,decision:null,evidence:[],error:'',total:0,unranked:0,skipped:0};
+async function probeApi(){
+ if(location.protocol==='file:'){apiStatus={checked:true,available:false,tbk:false,jd:false};nav();return}
+ try{
+  const res=await fetch('/api/status',{cache:'no-store'});
+  if(!res.ok)throw new Error('HTTP '+res.status);
+  const data=await res.json();
+  if(data&&data.ok){apiStatus={checked:true,available:true,tbk:Boolean(data.tbk),jd:Boolean(data.jd)};nav();return}
+ }catch{}
+ apiStatus={checked:true,available:false,tbk:false,jd:false};nav();
+}
+function liveRowHTML(r,idx){
+ const p=r.product||{},img=fixLiveImg(p.pict_url),disc=r.discount_pct!=null?r.discount_pct+'%':'未知';
+ const volLabel=r.platform==='京东'?'30 天订单':'日推广销量';
+ const good=p.good_rate!=null?'<span>好评率 <b>'+p.good_rate+'%</b></span>':'';
+ const thumb=img?'<img src="'+esc(img)+'" alt="'+esc(r.name)+'" loading="lazy" style="object-fit:cover;width:100%;height:100%">':'';
+ return '<button class="product-row" data-live-idx="'+idx+'"><span class="thumb">'+thumb+'<span class="rank">#'+String(idx+1).padStart(2,'0')+'</span></span><span><span class="rowtop"><span class="tag buy" style="background:#e6f3e6;color:#245b40">'+esc(r.platform)+'真实</span><span class="source">'+(p.nick||p.shop||p.brand||'官方联盟')+'</span></span><span role="heading" aria-level="3" class="rowname">'+esc(r.name)+'</span><span class="reason">标价 ¥'+(r.price!=null?r.price:'未知')+' → 券后 ¥'+(r.coupon_price!=null?r.coupon_price:'未知')+'（省 '+disc+'）</span><span class="metrics-inline"><span>优惠 <b>'+disc+'</b></span><span>'+volLabel+' <b>'+(r.volume!=null?num(r.volume):'未知')+'</b></span>'+good+'<span>佣金 <b>'+(r.commission_rate!=null?r.commission_rate+'%':'未知')+'</b></span></span></span><span class="rowprice"><small>券后价</small><span class="money"><i>¥</i>'+(r.coupon_price!=null?r.coupon_price:'—')+'</span><small>标价 <span class="old">¥'+(r.price!=null?r.price:'—')+'</span></small><span class="score">划算分 '+f1(r.worth_score||0)+'</span></span></button>';
+}
+function renderLiveResults(){
+ const st=liveState,pf=st.platform==='jd'?'京东':'淘宝';
+ const eliteTabs=st.platform==='jd'?'<div class="filteritems" aria-label="京东频道">'+[[1,'1 · 好券'],[2,'2 · 京粉精选'],[3,'3 · 更多']].map(([id,lbl])=>'<button data-elite="'+id+'" aria-pressed="'+(st.elite===id)+'">'+lbl+'</button>').join('')+'</div>':'';
+ const jdCard=st.platform==='jd'&&st.decision?'<section class="panel box" style="margin-bottom:14px"><div class="phead"><h2>频道首选建议：'+esc(st.decision.action)+'</h2><span class="source">京东联盟官方 API</span></div><p class="reason" style="margin-top:8px">'+esc(st.decision.reason)+'</p>'+(st.evidence.length?'<ul style="margin:10px 0 0 18px;font-size:13px;line-height:1.7;color:#3d4c41">'+st.evidence.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'')+'</section>':'';
+ return '<div class="pagehead"><div class="eyebrow">LIVE RESULTS</div><h1>'+(st.platform==='jd'?'京东京粉精选 · 频道 '+st.elite:'「'+esc(st.query)+'」的真实搜索结果')+'</h1><p class="intro">'+pf+'联盟官方 API · 共返回 '+st.total+' 件'+(st.unranked?' · '+st.unranked+' 件缺价未排名':'')+(st.skipped?' · 已跳过 '+st.skipped+' 条无效记录':'')+'</p></div><form id="searchform" class="panel compact-search"><div class="inputrow">'+tabs(st.platform)+inputHTML(st.query)+'</div><div id="hint" hidden></div></form>'+jdCard+'<div class="filterbar">'+eliteTabs+'<span class="sort">'+icon('sort',true)+'按划算分降序</span></div><div class="results">'+(st.items.length?st.items.map((r,idx)=>liveRowHTML(r,idx)).join(''):'<div class="panel filterempty"><h3>未返回可排名的商品</h3><button class="ghost" data-do="home">返回搜索</button></div>')+'</div><p class="infofoot">数据来自'+pf+'联盟官方 API。历史价与评论去水接口暂未接入，本页不展示任何虚构曲线或评论。</p>';
+}
+function renderLiveDetail(){
+ const st=liveState,p=st.item||{},d=st.decision||{action:'资料不足',reason:'当前暂无完整决策依据。'};
+ const k=liveActionKey(d.action),img=fixLiveImg(p.pict_url),link=fixLiveImg(p.url);
+ const listed=p.price,checkout=p.coupon_price,hasBoth=listed!=null&&checkout!=null&&listed>0;
+ const pct=hasBoth?Math.max(0,(listed-checkout)/listed*100).toFixed(1)+'%':'未知';
+ const save=hasBoth?(listed-checkout).toFixed(2):'未知';
+ const promos=(p.promotions||[]);
+ return '<div class="pagehead detailhead"><div><div class="eyebrow">LIVE DECISION REPORT</div><h1>真实商品决策详情</h1></div><button class="ghost" data-do="backlive">'+icon('back',true)+'返回结果</button></div><div class="detailtop"><section class="prodbrief panel"><div class="detail-pic">'+(img?'<img src="'+esc(img)+'" alt="'+esc(p.name)+'" style="object-fit:contain;width:100%;height:100%">':'')+'</div><div><span class="source">'+esc(p.platform||'联盟')+'联盟官方 API · 真实商品</span><h2 style="margin-top:7px">'+esc(p.name||'未命名商品')+'</h2><div class="sku">'+esc(p.nick||p.shop||p.brand||'')+(p.id?'<br>商品 ID '+esc(p.id):'')+'</div>'+(link?'<a class="textlink" style="display:inline-flex;margin-top:10px" href="'+esc(link)+'" target="_blank" rel="noopener">前往商品页查看 →</a>':'')+'</div></section><section class="decision '+k+'"><div class="dtop">'+icon('shield',true)+'当前价格建议</div><div class="dword"><strong>'+esc(d.action)+'</strong><b>'+(d.label?esc(d.label):'基于接口真实字段')+'</b></div><p>'+esc(d.reason||'')+'</p></section></div><div class="detailgrid"><div class="stack"><section class="panel box"><div class="phead"><h2>价格对比</h2><span class="micro">实时接口返回</span></div><div class="priceflow"><div><small>接口标价</small><b class="old">¥'+(listed!=null?listed:'未知')+'</b></div>'+icon('chev')+'<div><small>券后到手价</small><b>¥'+(checkout!=null?checkout:'未知')+'</b></div>'+icon('chev')+'<div class="savings"><small>显示节省</small><b>¥'+save+'</b></div></div></section>'+(promos.length?'<section class="panel box"><h2>接口列出的优惠</h2><ul style="margin:8px 0 0 18px;font-size:13px;line-height:1.7">'+promos.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p class="micro" style="margin-top:8px">可用性与叠加条件以结算页为准</p></section>':'')+'<section class="panel box"><h2>历史到手价与评论去水</h2><p class="evrow">当前联盟官方 API 不提供历史价格与评论正文，因此暂不绘制假曲线或虚构刷单比例。淘宝单品可通过本地「采集清单」逐日记录真实价格。</p></section></div><div class="stack"><section class="panel box"><h2>关键指标</h2><div class="kpis"><div class="kpi"><small>折扣力度</small><b>'+pct+'</b></div><div class="kpi"><small>'+(p.platform==='京东'?'30 天订单':'日推广销量')+'</small><b>'+(p.volume!=null?num(p.volume):'未知')+'</b></div><div class="kpi"><small>佣金率</small><b>'+(p.commission_rate!=null?p.commission_rate+'%':'未知')+'</b></div></div>'+(p.good_rate!=null?'<div class="ruleline"></div><p class="evrow">好评率：<b>'+p.good_rate+'%</b>'+(p.comments!=null?'（评论数 '+num(p.comments)+'）':'')+'</p>':'')+'</section>'+(st.evidence.length?'<section class="panel box"><h2>证据链</h2><ul style="margin:8px 0 0 18px;font-size:13px;line-height:1.7">'+st.evidence.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul></section>':'')+'</div></div>';
+}
+async function runLiveQuery(q,p,eliteOverride){
+ const platformKey=p==='jd'?'jd':'tb';
+ if(!(platformKey==='jd'?apiStatus.jd:apiStatus.tbk)){
+  go('states',{p:platformKey,s:'creds',q});
+  return;
+ }
+ liveState={...liveState,mode:'loading',query:q,platform:platformKey,elite:eliteOverride||1,error:''};
+ G('content').innerHTML='<div class="pagehead"><div class="eyebrow">LIVE SEARCH</div><h1>正在查询'+(platformKey==='jd'?'京东':'淘宝')+'联盟</h1><p class="intro">'+esc(q||'京粉精选')+'</p></div><section class="panel state-main"><div><div class="state-illustration"><span class="spinner"></span></div><h2>正在拉取真实商品数据…</h2><p class="query-text">请求走服务端代理，密钥不会暴露到浏览器。</p></div></section>';
+ try{
+  let url='';
+  if(platformKey==='jd'){
+   const ch=eliteOverride||(/^[123]$/.test(q.trim())?Number(q.trim()):1);
+   liveState.elite=ch;
+   url='/api/jd?elite='+ch;
+  }else if(isTaobaoItemInput(q)){
+   url='/api/item?id='+encodeURIComponent(q.trim());
+  }else{
+   url='/api/tbk?kw='+encodeURIComponent(q.trim());
+  }
+  const res=await fetch(url,{cache:'no-store'});
+  const json=await res.json();
+  if(!json.ok)throw new Error(json.error||'查询失败');
+  if(platformKey==='tb'&&isTaobaoItemInput(q)){
+   liveState={...liveState,mode:'detail',item:json.data.product,decision:json.data.decision,evidence:[],items:[]};
+   G('content').innerHTML=renderLiveDetail();
+  }else{
+   const d=json.data;
+   liveState={...liveState,mode:'results',items:d.ranked||[],total:d.total||0,unranked:d.unranked||0,skipped:d.skipped||0,decision:d.decision||null,evidence:d.evidence||[]};
+   G('content').innerHTML=renderLiveResults();
+  }
+  window.scrollTo(0,0);
+ }catch(err){
+  liveState.mode='error';liveState.error=err.message||String(err);
+  G('content').innerHTML='<div class="pagehead"><div class="eyebrow">LIVE ERROR</div><h1>查询失败</h1></div><section class="panel state-main"><div><h2>未能获取实时数据</h2><p class="query-text">'+esc(liveState.error)+'</p><div class="state-actions"><button class="primary" data-do="home">返回搜索</button><button class="ghost" data-example="降噪耳机">查看示例数据</button></div></div></section>';
+ }
+}
 function nav(){const h=currentRoute.page;const ln=(key,ic)=>'<a class="navlink" '+(key===h?'aria-current="page"':'')+' href="'+href(key,key==='results'?{q:lastQuery,p:lastPlatform}:key==='detail'?{i:lastProduct,p:lastPlatform}:key==='home'?{p:lastPlatform}:{s:'loading',p:lastPlatform})+'">'+icon(ic)+names[key]+'<span class="navslash"></span></a>';
-G('sidebar').innerHTML='<a class="brand" href="'+href('home',{p:lastPlatform})+'"><img src="'+IMAGES.logo+'" alt="砍价侠"><span><span class="wordmark">Kanjia<i>X</i></span><small>购物决策工作台</small></span></a><nav aria-label="主导航"><div class="navlabel">购物决策</div>'+ln('home','search')+ln('results','layers')+ln('detail','report')+(document.body.hasAttribute('data-local-api')?'<a class="navlink" href="/live">'+icon('link')+'联盟实时查询</a>':'')+'<div class="navlabel secondary">设计预览</div>'+ln('states','states')+'</nav><div class="sidefoot"><div class="legendbox"><div class="legendtitle">决策图例</div>'+['buy','wait','swap'].map(k=>'<div class="legendrow">'+tag(k,true)+'<span>'+actions[k][2]+'</span></div>').join('')+'</div></div>';
-G('top').innerHTML='<div class="crumb"><button class="mobilebtn iconbtn" data-do="menu" aria-label="打开导航" aria-expanded="false">'+icon('menu')+'</button><span class="mobbrand">KanjiaX</span><span class="desktopcrumb">工作台</span><span class="divider">/</span><b>'+names[h]+'</b></div><div class="topactions"><span class="sample">示例数据</span><button class="toolbtn" data-do="guide" aria-label="决策说明">'+icon('book',true)+'<span class="toolbarword">决策说明</span></button></div>'}
+G('sidebar').innerHTML='<a class="brand" href="'+href('home',{p:lastPlatform})+'"><img src="'+IMAGES.logo+'" alt="砍价侠"><span><span class="wordmark">Kanjia<i>X</i></span><small>购物决策工作台</small></span></a><nav aria-label="主导航"><div class="navlabel">购物决策</div>'+ln('home','search')+ln('results','layers')+ln('detail','report')+'<a class="navlink" href="/live">'+icon('link')+'实时查询 / 清单</a><div class="navlabel secondary">设计预览</div>'+ln('states','states')+'</nav><div class="sidefoot"><div class="legendbox"><div class="legendtitle">决策图例</div>'+['buy','wait','swap'].map(k=>'<div class="legendrow">'+tag(k,true)+'<span>'+actions[k][2]+'</span></div>').join('')+'</div></div>';
+G('top').innerHTML='<div class="crumb"><button class="mobilebtn iconbtn" data-do="menu" aria-label="打开导航" aria-expanded="false">'+icon('menu')+'</button><span class="mobbrand">KanjiaX</span><span class="desktopcrumb">工作台</span><span class="divider">/</span><b>'+names[h]+'</b></div><div class="topactions">'+liveBadgeHTML()+'<button class="toolbtn" data-do="guide" aria-label="决策说明">'+icon('book',true)+'<span class="toolbarword">决策说明</span></button></div>'}
 function tabs(p){return '<div class="switch" aria-label="选择购物平台">'+[['tb','淘宝'],['jd','京东']].map(([k,t])=>'<button type="button" data-p="'+k+'" aria-pressed="'+(k===p)+'">'+t+'</button>').join('')+'</div>'}
 function inputHTML(value=''){return '<label class="inputwrap">'+icon('search')+'<input id="query" name="q" autocomplete="off" aria-label="商品关键词、链接或单品 ID" placeholder="输入商品关键词、链接或单品 ID" value="'+esc(value)+'"></label><button class="primary" type="submit">'+icon('search',true)+'开始分析</button>'}
 function home(p){let examples=[[0,'降噪耳机','对比三款头戴耳机'],[3,'电动牙刷','查看同款价格走势'],[4,'保温杯','查看评论去水证据']];
@@ -76,7 +157,8 @@ function openModal(mode){const p=currentRoute.p,t=product(currentRoute.i||0,p);l
  if(mode==='review'){title='评论判定依据';body='<h3>已分析 '+t.total+' 条评论</h3><p>先识别好评中同时出现物流及质量、满意等常见措辞的样本。若至少 3 条模板好评集中在连续 3 天内发布，则计入疑似样本。</p><h3>本商品的命中情况</h3><p>'+t.hits+' 条命中，占 '+r1(t.hits/t.total*100)+'%。'+t.signal+'。此项仅表示样本符合规则，不能证明商家刷单。</p><h3>对建议的影响</h3><p>'+t.reason+'</p>'}
  if(mode==='credentials'){title=platform(p)+'联盟配置说明';body='<h3>由项目管理员在服务端配置</h3><p>将项目的 <code>config.example.json</code> 复制为 <code>config.json</code>。'+(p==='tb'?'在 tbk 配置中填写 app_key、app_secret 和 adzone_id，并确认物料搜索权限。':'在 jd 配置中填写 app_key、app_secret、union_id 及所用推广位对应的 site_id 或 position_id。')+'</p><h3>验证接入</h3><p>按项目 README 启动服务并检查对应平台的状态。密钥仅保存在服务端。此设计稿使用离线样本展示交互。</p>'}
  modalOpener=document.activeElement;G('guide').innerHTML='<div class="dialog-head"><h2>'+title+'</h2><button class="iconbtn" data-do="closemodal" aria-label="关闭">'+icon('close')+'</button></div><div class="guidebody">'+body+'</div>';G('guide').showModal()}
-function startQuery(text,p){const q=text.trim().slice(0,160);if(!q){const h=G('hint');if(h){h.hidden=false;h.className='search-hint error';h.textContent='请输入商品关键词、商品链接或单品 ID。'}G('query')?.focus();return}
+function startQuery(text,p){const q=text.trim().slice(0,160);if(!q&&!(apiStatus.available&&p==='jd')){const h=G('hint');if(h){h.hidden=false;h.className='search-hint error';h.textContent='请输入商品关键词、商品链接或单品 ID。'}G('query')?.focus();return}
+ if(apiStatus.available){runLiveQuery(q,p);return}
  go('states',{p,s:'loading',q,run:'1'})}
 function complete(q,p){let k=q.trim(),target=p;try{const u=new URL(k);let jd=/(^|\.)jd\.com$/i.test(u.hostname),tb=/(^|\.)(taobao|tmall)\.com$/i.test(u.hostname);if(jd||tb){target=jd?'jd':'tb';k=u.searchParams.get('id')||u.searchParams.get('sku')||u.pathname.match(/(\d+)\.html/)?.[1]||k}}catch{}
  const match=catalog.map((_,i)=>product(i,target)).find(t=>t.id===k);lastQuery=match?match.cat:q;filter='all';if(match)go('detail',{p:target,i:match.i,q:match.cat});else if(matches(target,k).length)go('results',{p:target,q:k});else go('states',{p:target,s:'empty',q})}
@@ -87,9 +169,12 @@ document.querySelector('.skip').addEventListener('click',e=>{e.preventDefault();
 document.addEventListener('submit',e=>{if(e.target.id==='searchform'){e.preventDefault();startQuery(G('query').value,currentRoute.p)}});
 document.addEventListener('click',e=>{const b=e.target.closest('button,[data-do]');if(!b)return;const d=b.dataset,{page,p,q,i,s}=currentRoute;
  if(d.p){if(page==='results'){filter='all';startQuery(G('query').value||q,d.p)}else{const v=G('query')?.value||'';lastPlatform=d.p;history.replaceState({},'',href('home',{p:d.p}));render();G('query').value=v;document.querySelector('[data-p="'+d.p+'"]').focus()}return}
- if(d.example){startQuery(d.example,p);return}if(d.i!==undefined){go('detail',{p,i:d.i,q:page==='results'?q:catalog[Number(d.i)][4]});return}
+ if(d.example){if(apiStatus.available&&(p==='jd'?apiStatus.jd:apiStatus.tbk)){runLiveQuery(d.example,p)}else{startQuery(d.example,p)}return}
+ if(d.liveIdx!==undefined){const r=liveState.items[Number(d.liveIdx)];if(r){liveState.item={...(r.product||{}),price:r.price,coupon_price:r.coupon_price,volume:r.volume,commission_rate:r.commission_rate,url:r.url,platform:r.platform,id:r.id,name:r.name};if(r.platform==='京东'&&liveState.decision&&Number(d.liveIdx)===0){/* 保留频道首选决策 */}else{liveState.decision={action:r.discount_pct>=15?'买':'等',label:r.discount_pct>=15?'当前有折扣':'可观望',reason:'当前到手价比接口标价低 '+r.discount_pct+'%。'};liveState.evidence=[]}G('content').innerHTML=renderLiveDetail();window.scrollTo(0,0)}return}
+ if(d.elite!==undefined){runLiveQuery(String(d.elite),'jd',Number(d.elite));return}
+ if(d.i!==undefined){go('detail',{p,i:d.i,q:page==='results'?q:catalog[Number(d.i)][4]});return}
  if(d.filter){filter=d.filter;render();document.querySelector('[data-filter="'+filter+'"]')?.focus();return}if(d.period){period=Number(d.period);render();document.querySelector('[data-period="'+period+'"]')?.focus();return}if(d.state){go('states',{p,s:d.state});return}
- switch(d.do){case 'guide':case 'review':case 'credentials':openModal(d.do);break;case 'closemodal':G('guide').close();break;case 'menu':G('sidebar').classList.add('open');G('shade').hidden=false;b.setAttribute('aria-expanded','true');G('sidebar').querySelector('a').focus();break;case 'home':go('home',{p});break;case 'demoresults':go('results',{p,q:'降噪耳机'});break;case 'insufficient':G('guide').close();go('detail',{p,i:5,q:'真无线耳机'});break;case 'retrysearch':history.pushState({},'',href('home',{p}));render(true);G('query').value=q||'便携投影仪';G('query').focus();G('query').select();break}});
+ switch(d.do){case 'backlive':G('content').innerHTML=renderLiveResults();window.scrollTo(0,0);break;case 'guide':case 'review':case 'credentials':openModal(d.do);break;case 'closemodal':G('guide').close();break;case 'menu':G('sidebar').classList.add('open');G('shade').hidden=false;b.setAttribute('aria-expanded','true');G('sidebar').querySelector('a').focus();break;case 'home':go('home',{p});break;case 'demoresults':go('results',{p,q:'降噪耳机'});break;case 'insufficient':G('guide').close();go('detail',{p,i:5,q:'真无线耳机'});break;case 'retrysearch':history.pushState({},'',href('home',{p}));render(true);G('query').value=q||'便携投影仪';G('query').focus();G('query').select();break}});
 G('shade').addEventListener('click',closeMenu);G('guide').addEventListener('close',()=>{if(modalOpener?.isConnected)modalOpener.focus()});G('guide').addEventListener('click',e=>{if(e.target===G('guide')){const r=G('guide').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)G('guide').close()}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&G('sidebar').classList.contains('open')){closeMenu();document.querySelector('[data-do="menu"]').focus()}});
 window.addEventListener('hashchange',()=>{filter='all';period=30;render(true)});
@@ -104,5 +189,5 @@ function spec(which){const header=(en,cn)=>'<header class="spec-header"><div><di
  const visual=header('DESIGN HANDOFF / VISUAL SYSTEM','品牌与决策组件规范')+'<div class="specgrid"><section class="panel wide"><h2>品牌色与功能色</h2><div class="swatches">'+
  sw('主色 / 买','#2B6E4F','#2B6E4F')+sw('刀痕起色','#BFE3B4','#BFE3B4')+sw('刀痕收色','#7FC98F','#7FC98F')+sw('观望 / 等','#F5A623','#F5A623')+sw('风险 / 换','#D9534F','#D9534F')+sw('信息底色','#F6F8F5','#F6F8F5')+'</div></section><section class="panel"><h2>字体与层级</h2><table class="spectable"><tr><th>中文</th><td>苹方、微软雅黑、思源黑体，按平台回退。标题 700–800 字重，正文 400–500。</td></tr><tr><th>英文与数字</th><td>界面优先 Inter，金额和指标使用 Arial 与等宽数字，方便逐行比价。</td></tr><tr><th>字号 / px</th><td>首页主标题 41–70，页面标题 28–40，卡片标题 17–22，正文 14–16，次要注释 12–13。</td></tr></table></section><section class="panel"><h2>Logo 与刀痕</h2><p>导航使用定稿透明原图，保留「砍」字、下方中文与原有刀痕；旁置 KanjiaX 英文名。窄屏页头显示英文名，展开导航可见完整标志。</p><p style="margin-top:14px">刀痕统一由左下向右上。首页产品背后的斜切高光、结论卡角部和进度条末端复用该方向。按钮使用深绿，选中内容配浅绿底或深绿实底。</p></section><section class="panel wide"><h2>统一决策标签</h2>'+[['buy','推荐行动','浅绿底 #E6F3E6，深绿字 #245B40，勾号。低位且评论正常。'],['wait','观望','浅琥珀底 #FFF3D9，棕字 #805000，时钟。历史价格处于高位。'],['swap','规避风险','浅红底 #FCEAE8，深红字 #9E332F，换向图标。评论命中风险规则。']].map(([k,n,v])=>'<div class="specrow">'+tag(k)+'<b>'+n+'</b><span class="desc">'+v+'</span></div>').join('')+'<p style="font-size:13px;margin-top:9px">列表标签用 14 px 粗体、15 px 线性图标和 7 px 圆角。详情卡放大同一结论字至 40 px，并给出一句可核对的理由。资料不足时采用灰色「待判断」。</p></section></div>';
  document.body.innerHTML='<div class="specpage">'+(which==='layout'?layout:visual)+'</div>'}
-const board=new URLSearchParams(location.search).get('spec');if(['layout','visual'].includes(board))spec(board);else render();
+const board=new URLSearchParams(location.search).get('spec');if(['layout','visual'].includes(board))spec(board);else{render();probeApi();}
 </script></body></html>

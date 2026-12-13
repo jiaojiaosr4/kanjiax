@@ -114,6 +114,22 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(res["data"]["decision"]["action"], "买")
         self.assertTrue(any("满200减100元" in e for e in res["data"]["evidence"]))
 
+    def test_vercel_api_handlers_are_loadable(self):
+        import importlib.util
+        import sys
+
+        api_dir = Path(__file__).resolve().parents[1] / "api"
+        self.assertTrue((Path(__file__).resolve().parents[1] / "vercel.json").is_file())
+        sys.path.insert(0, str(api_dir))
+        try:
+            for name in ("status", "tbk", "item", "jd"):
+                spec = importlib.util.spec_from_file_location(f"api_{name}", api_dir / f"{name}.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.assertTrue(callable(module.handler))
+        finally:
+            sys.path.remove(str(api_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
