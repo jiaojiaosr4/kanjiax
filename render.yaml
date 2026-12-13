@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: kanjiax
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python web.py --no-browser --host 0.0.0.0
+    healthCheckPath: /healthz
+    envVars:
+      - key: TBK_APP_KEY
+        sync: false
+      - key: TBK_APP_SECRET
+        sync: false
+      - key: TBK_ADZONE_ID
+        sync: false
+      - key: JD_APP_KEY
+        sync: false
+      - key: JD_APP_SECRET
+        sync: false
+      - key: JD_UNION_ID
+        sync: false
+      - key: JD_SITE_ID
+        sync: false
+      - key: JD_POSITION_ID
+        sync: false

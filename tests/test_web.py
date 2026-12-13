@@ -130,6 +130,13 @@ class WebApiTests(unittest.TestCase):
         finally:
             sys.path.remove(str(api_dir))
 
+    def test_health_and_server_args_env(self):
+        self.assertEqual(web.api_health(), {"ok": True})
+        with patch.dict("os.environ", {"HOST": "0.0.0.0", "PORT": "10000"}, clear=False):
+            host, port, open_browser = web.parse_server_args(["--no-browser"])
+        self.assertEqual((host, port, open_browser), ("0.0.0.0", 10000, False))
+        self.assertTrue((Path(__file__).resolve().parents[1] / "render.yaml").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

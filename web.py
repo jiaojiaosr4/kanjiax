@@ -14,9 +14,10 @@
 # 凭证从 config.json 读取（密钥只在后端，绝不暴露到页面）。
 
 import json
+import os
 import sys
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlparse
 
@@ -204,7 +205,13 @@ def api_watchlist_collect(payload=None):
     }
 
 
+def api_health(query=None):
+    """健康检查端点（供 Render 等托管平台探活）。"""
+    return {"ok": True}
+
+
 GET_ROUTES = {
+    "/healthz": api_health,
     "/api/status": api_status,
     "/api/tbk": api_tbk,
     "/api/item": api_item,
@@ -292,19 +299,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def main(argv=None):
+def parse_server_args(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    port = DEFAULT_PORT
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     open_browser = True
+    if "--host" in args:
+        host = args[args.index("--host") + 1]
     if "--port" in args:
         port = int(args[args.index("--port") + 1])
     if "--no-browser" in args:
         open_browser = False
+    return host, port, open_browser
 
-    server = HTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}"
+
+def main(argv=None):
+    host, port, open_browser = parse_server_args(argv)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{display_host}:{port}"
     print("=" * 52)
-    print(f"砍价侠已启动：{url}")
+    print(f"砍价侠已启动：{url}（监听 {host}:{port}）")
     print("关闭本窗口或按 Ctrl+C 停止。")
     print("=" * 52)
     if open_browser:
