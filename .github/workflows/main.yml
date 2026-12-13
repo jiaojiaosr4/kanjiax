@@ -19,9 +19,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 安装依赖
-        run: |
-          pip install -r requirements.txt
+     
 
       - name: 运行采集脚本
         env:
