@@ -1,0 +1,119 @@
+"""web.py 离线单元测试：京东决策复用与 watchlist 管理接口。"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import web
+from adapter import TbkAdapter
+from jd_adapter import JdAdapter
+
+
+class FakeTbk:
+    def configured(self):
+        return True
+
+    def item_info(self, item_id):
+        return [{
+            "id": item_id,
+            "name": f"测试商品-{item_id}",
+            "platform": "淘宝",
+            "price": 199,
+            "coupon_price": 129,
+            "price_source": "final_promotion_price",
+            "promotions": ["满100减20"],
+        }]
+
+
+class WebApiTests(unittest.TestCase):
+    def test_status_checks_jd_env_via_load(self):
+        with patch.object(TbkAdapter, "load", return_value=FakeTbk()), \
+                patch.object(JdAdapter, "load", return_value=JdAdapter("k", "s")):
+            result = web.api_status()
+        self.assertEqual(result, {"ok": True, "tbk": True, "jd": True})
+
+    def test_watchlist_add_delete_and_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watchlist_path = Path(folder) / "watchlist.json"
+            with patch.object(web, "WATCHLIST_PATH", watchlist_path):
+                self.assertEqual(web.api_watchlist()["data"]["items"], [])
+
+                # 只填规格不填优惠条件应被拦截
+                bad = web.api_watchlist_add({
+                    "item_id": "12345",
+                    "name": "耳机",
+                    "specification": "黑色",
+                    "eligibility": "",
+                })
+                self.assertFalse(bad["ok"])
+
+                # 支持淘宝链接解析出 item_id
+                added = web.api_watchlist_add({
+                    "item_id": "https://item.taobao.com/item.htm?id=987654",
+                    "name": "保温杯",
+                    "specification": "500ml 白色",
+                    "eligibility": "普通用户",
+                })
+                self.assertTrue(added["ok"])
+                self.assertEqual(added["data"]["items"][0]["item_id"], "987654")
+
+                # 重复添加应拦截
+                dup = web.api_watchlist_add({"item_id": "987654", "name": "保温杯"})
+                self.assertFalse(dup["ok"])
+
+                # 持久化检查
+                saved = json.loads(watchlist_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved), 1)
+
+                # 删除
+                deleted = web.api_watchlist_delete({"item_id": "987654"})
+                self.assertTrue(deleted["ok"])
+                self.assertEqual(deleted["data"]["items"], [])
+
+                missing = web.api_watchlist_delete({"item_id": "987654"})
+                self.assertFalse(missing["ok"])
+
+    def test_watchlist_collect_writes_sqlite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watchlist_path = Path(folder) / "watchlist.json"
+            db_path = Path(folder) / "prices.sqlite3"
+            watchlist_path.write_text(
+                json.dumps([{"item_id": "abc123", "name": "测试耳机", "specification": "标准版", "eligibility": "普通用户"}]),
+                encoding="utf-8",
+            )
+            with patch.object(web, "WATCHLIST_PATH", watchlist_path), \
+                    patch.object(web, "PRICE_DB_PATH", db_path), \
+                    patch.object(TbkAdapter, "load", return_value=FakeTbk()):
+                res = web.api_watchlist_collect({})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"]["succeeded"], 1)
+            self.assertEqual(res["data"]["failed"], 0)
+            self.assertTrue(db_path.is_file())
+
+    def test_api_jd_uses_shared_decision(self):
+        adapter = JdAdapter("k", "s")
+        sample = [{
+            "id": "1001",
+            "name": "降噪耳机",
+            "platform": "京东",
+            "price": 200,
+            "coupon_price": 100,
+            "commission_rate": 10,
+            "volume": 500,
+            "comments": 2000,
+            "good_rate": 98,
+            "category_id": "999",
+            "promotions": ["满200减100元"],
+        }]
+        with patch.object(JdAdapter, "load", return_value=adapter), \
+                patch.object(adapter, "jingfen_select", return_value=sample):
+            res = web.api_jd({"elite": ["1"]})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["decision"]["action"], "买")
+        self.assertTrue(any("满200减100元" in e for e in res["data"]["evidence"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

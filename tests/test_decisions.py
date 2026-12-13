@@ -279,7 +279,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const page = fs.readFileSync(process.argv[1], "utf8");
 const dataLine = page.split("\n").find(line => line.startsWith("const DATA = "));
-const data = JSON.parse(dataLine.slice("const DATA = ".length, -1));
+const data = JSON.parse(dataLine.trim().slice("const DATA = ".length, -1));
 const logic = page.slice(page.indexOf("function readNumber("), page.indexOf("// 页面内提示"));
 const rank = vm.runInNewContext(logic + '\nsorted', {DATA: data});
 const rankings = Object.fromEntries(Object.keys(data.keywords).map(keyword =>

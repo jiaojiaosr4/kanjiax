@@ -2,14 +2,15 @@
 # 砍价侠 KanjiaX - 本地网页应用（实时购物决策）
 #
 # 双击「启动砍价侠.bat」即可启动：自动起本地服务并打开浏览器，
-# 在页面里实时查询淘宝 / 京东联盟真实数据，输出 买 / 等 / 换 决策。
+# 在页面里实时查询淘宝 / 京东联盟真实数据，输出 买 / 等 / 换 决策，
+# 并支持管理 watchlist.json 每日采集清单与一键采集。
 #
 # 用法：
 #   python web.py               # 启动并自动打开浏览器（默认端口 8765）
 #   python web.py --port 9000   # 指定端口
 #   python web.py --no-browser  # 不自动打开浏览器
 #
-# 只依赖 Python 标准库，复用 adapter.py / jd_adapter.py / engine.py，
+# 只依赖 Python 标准库，复用 adapter.py / jd_adapter.py / engine.py / collect_prices.py，
 # 凭证从 config.json 读取（密钥只在后端，绝不暴露到页面）。
 
 import json
@@ -20,15 +21,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlparse
 
 from adapter import TbkAdapter
-from engine import analyze_search_results, taobao_price_decision
+from collect_prices import collect as collect_watchlist_prices, load_watchlist
+from engine import analyze_search_results, jd_elite_decision, taobao_price_decision
 from jd_adapter import JdAdapter
 
 DEFAULT_PORT = 8765
-
-
-def format_metric(value, prefix="", suffix=""):
-    """数值显示：缺失显示「未知」。"""
-    return "未知" if value is None else f"{prefix}{value:g}{suffix}"
+MAX_BODY_BYTES = 1024 * 1024
+BASE_DIR = Path(__file__).resolve().parent
+WATCHLIST_PATH = BASE_DIR / "watchlist.json"
+PRICE_DB_PATH = BASE_DIR / "price_history.sqlite3"
 
 
 def taobao_item_id(text):
@@ -46,12 +47,27 @@ def taobao_item_id(text):
     raise ValueError("请输入淘宝商品 ID 或带 id 参数的淘宝、天猫商品链接")
 
 
+def _save_watchlist(entries, path=None):
+    target = Path(path or WATCHLIST_PATH)
+    target.write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _read_watchlist(path=None):
+    target = Path(path or WATCHLIST_PATH)
+    if not target.is_file():
+        return []
+    return load_watchlist(target)
+
+
 def api_status(query=None):
     """返回淘宝/京东凭证是否已配置（供前端提示可用能力）。"""
     return {
         "ok": True,
         "tbk": TbkAdapter.load().configured(),
-        "jd": JdAdapter.from_config().configured(),
+        "jd": JdAdapter.load().configured(),
     }
 
 
@@ -94,7 +110,9 @@ def api_jd(query):
         elite = int((query.get("elite", ["1"])[0]) or "1")
     except ValueError:
         elite = 1
-    adapter = JdAdapter.from_config()
+    if elite < 1:
+        elite = 1
+    adapter = JdAdapter.load()
     if not adapter.configured():
         return {"ok": False, "error": "京东联盟凭证未配置，请填写 config.json 的 jd 段"}
     products = adapter.jingfen_select(elite_id=elite, page_size=20)
@@ -103,64 +121,106 @@ def api_jd(query):
     label = f"京东京粉精选 · 频道 {elite}"
     result = analyze_search_results(label, products)
     result["skipped"] = getattr(products, "skipped", 0)
-    ranked = result["ranked"]
-    if not ranked:
+    jd_decision = jd_elite_decision(result["ranked"])
+    if not jd_decision:
         result["top"] = None
         result["decision"] = None
         result["evidence"] = []
         return {"ok": True, "data": result}
 
-    top = ranked[0]
-    tp = top["product"]
-    discount = top["discount_pct"]
-    good = tp.get("good_rate")
-    orders = top["volume"]
-    category_id = tp.get("category_id")
-    similar = [
-        c for c in ranked[1:]
-        if category_id and c["product"].get("category_id") == category_id
-        and c["id"] and top["id"] and c["id"] != top["id"]
-        and (c["coupon_price"] or 0) < (top["coupon_price"] or 0)
-    ]
-    alternative = min(similar, key=lambda c: c["coupon_price"], default=None) if similar else None
-
-    if discount >= 40 and good is not None and good >= 95 and orders:
-        action = "买"
-        reason = f"券后省 {discount:g}%，好评率 {good:g}%，近 30 天 {orders:g} 单，可考虑入手。"
-    elif discount < 15 and alternative:
-        action = "换"
-        reason = f"当前价较标价低 {discount:g}%，有到手价更低的同品类候选。选购前请核对型号和规格。"
-    else:
-        action = "等"
-        reason = f"当前价较标价低 {discount:g}%，近 30 天订单 {format_metric(orders)}，好评率 {format_metric(good, suffix='%')}，可继续观察。"
-
-    evidence = [
-        f"价格：标价 ¥{top['price']:g} → 到手价 ¥{top['coupon_price']:g}（较标价低 {discount:g}%）",
-        f"口碑：评论数 {format_metric(tp.get('comments'))}，好评率 {format_metric(good, suffix='%')}",
-        f"近 30 天订单：{format_metric(orders)}",
-    ]
-    promotions = tp.get("promotions") or []
-    if promotions:
-        evidence.append("接口列出的优惠券（可用性与叠加条件以结算页为准）：" + "、".join(promotions))
-    if alternative:
-        evidence.append(f"同品类较低价候选：{alternative['name'][:32]}，到手价 ¥{alternative['coupon_price']:g}，请核对规格。")
-
-    result["top"] = top
-    result["decision"] = {"action": action, "reason": reason}
-    result["evidence"] = evidence
+    result["top"] = jd_decision["top"]
+    result["decision"] = jd_decision["decision"]
+    result["evidence"] = jd_decision["evidence"]
     return {"ok": True, "data": result}
 
 
-ROUTES = {
+def api_watchlist(query=None):
+    """查看 watchlist.json 每日采集清单。"""
+    entries = _read_watchlist()
+    return {"ok": True, "data": {"items": entries}}
+
+
+def api_watchlist_add(payload):
+    """向 watchlist.json 新增商品（specification 与 eligibility 须同填或同空）。"""
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "请求格式错误"}
+    raw_id = str(payload.get("item_id") or "").strip()
+    if not raw_id:
+        return {"ok": False, "error": "请输入淘宝商品 ID 或链接"}
+    item_id = taobao_item_id(raw_id)
+    name = str(payload.get("name") or "").strip()
+    specification = str(payload.get("specification") or "").strip()
+    eligibility = str(payload.get("eligibility") or "").strip()
+    if bool(specification) != bool(eligibility):
+        return {"ok": False, "error": "规格与优惠条件必须同时填写或同时留空"}
+
+    entries = _read_watchlist()
+    if any(entry["item_id"] == item_id for entry in entries):
+        return {"ok": False, "error": f"商品 {item_id} 已在采集清单中"}
+    entries.append({
+        "item_id": item_id,
+        "name": name,
+        "specification": specification,
+        "eligibility": eligibility,
+    })
+    _save_watchlist(entries)
+    return {"ok": True, "data": {"items": entries}}
+
+
+def api_watchlist_delete(payload):
+    """从 watchlist.json 移除指定商品。"""
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "请求格式错误"}
+    item_id = str(payload.get("item_id") or "").strip()
+    if not item_id:
+        return {"ok": False, "error": "缺少要删除的商品 ID"}
+    entries = _read_watchlist()
+    remaining = [entry for entry in entries if entry["item_id"] != item_id]
+    if len(remaining) == len(entries):
+        return {"ok": False, "error": f"清单中未找到商品 {item_id}"}
+    _save_watchlist(remaining)
+    return {"ok": True, "data": {"items": remaining}}
+
+
+def api_watchlist_collect(payload=None):
+    """一键触发 watchlist.json 内全部商品的价格采集。"""
+    entries = _read_watchlist()
+    if not entries:
+        return {"ok": False, "error": "采集清单为空，请先添加商品"}
+    adapter = TbkAdapter.load()
+    if not adapter.configured():
+        return {"ok": False, "error": "淘宝联盟凭证未配置，请填写 config.json 的 tbk 段"}
+    results = collect_watchlist_prices(entries, adapter, str(PRICE_DB_PATH))
+    succeeded = sum(1 for item in results if item["ok"])
+    failed = len(results) - succeeded
+    return {
+        "ok": True,
+        "data": {
+            "total": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        },
+    }
+
+
+GET_ROUTES = {
     "/api/status": api_status,
     "/api/tbk": api_tbk,
     "/api/item": api_item,
     "/api/jd": api_jd,
+    "/api/watchlist": api_watchlist,
+}
+
+POST_ROUTES = {
+    "/api/watchlist/add": api_watchlist_add,
+    "/api/watchlist/delete": api_watchlist_delete,
+    "/api/watchlist/collect": api_watchlist_collect,
 }
 
 
 class Handler(BaseHTTPRequestHandler):
-    """本地 HTTP 服务：返回前端页面 + 提供数据查询接口。"""
+    """本地 HTTP 服务：返回前端页面 + 提供数据查询与清单管理接口。"""
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -172,13 +232,40 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/live", "/web.html"):
             self._serve_html("web.html")
             return
-        handler = ROUTES.get(path)
+        handler = GET_ROUTES.get(path)
         if handler is None:
             self._json({"ok": False, "error": "未知接口"}, status=404)
             return
         try:
             self._json(handler(query))
         except Exception as error:  # 网络 / 接口异常，转成友好 JSON 返回给前端
+            self._json({"ok": False, "error": str(error)}, status=500)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        handler = POST_ROUTES.get(parsed.path)
+        if handler is None:
+            self._json({"ok": False, "error": "未知接口"}, status=404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._json({"ok": False, "error": "无效的请求长度"}, status=400)
+            return
+        if length > MAX_BODY_BYTES:
+            self._json({"ok": False, "error": "请求内容过大"}, status=413)
+            return
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            self._json({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+            return
+        try:
+            self._json(handler(payload))
+        except ValueError as error:
+            self._json({"ok": False, "error": str(error)}, status=400)
+        except Exception as error:
             self._json({"ok": False, "error": str(error)}, status=500)
 
     def _json(self, payload, status=200):

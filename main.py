@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from data import SAMPLE_PRODUCTS
 from engine import (
     analyze_price_history, analyze_product, analyze_search_results,
-    discount_percentage, taobao_price_decision,
+    discount_percentage, jd_elite_decision, taobao_price_decision,
 )
 from price_history import record_price
 
@@ -472,41 +472,14 @@ def run_jd_mode(elite):
         print("商品价格不完整，已生成无推荐结果的 report.html")
         return
 
-    top = ranked[0]
+    jd_decision = jd_elite_decision(ranked)
+    top = jd_decision["top"]
     tp = top["product"]
     discount = top["discount_pct"]
-    good = tp.get("good_rate")
-    orders = top["volume"]
-    category_id = tp.get("category_id")
-    similar = [
-        candidate for candidate in ranked[1:]
-        if category_id and candidate["product"].get("category_id") == category_id
-        and candidate["id"] and top["id"] and candidate["id"] != top["id"]
-        and candidate["coupon_price"] < top["coupon_price"]
-    ]
-    alternative = min(similar, key=lambda candidate: candidate["coupon_price"], default=None)
-
-    if discount >= 40 and good is not None and good >= 95 and orders:
-        action = "买"
-        reason = f"券后省 {discount:g}%，好评率 {good:g}%，近 30 天 {orders:g} 单，可考虑入手。"
-    elif discount < 15 and alternative:
-        action = "换"
-        reason = f"当前价较标价低 {discount:g}%，有到手价更低的同品类候选。选购前请核对型号和规格。"
-    else:
-        action = "等"
-        reason = f"当前价较标价低 {discount:g}%，近 30 天订单 {format_metric(orders)}，好评率 {format_metric(good, suffix='%')}，可以继续观察。"
+    action = jd_decision["decision"]["action"]
+    reason = jd_decision["decision"]["reason"]
+    evidence = jd_decision["evidence"]
     color = ACTION_COLOR[action]
-
-    evidence = [
-        f"价格：标价 ¥{top['price']:g} → 到手价 ¥{top['coupon_price']:g}（较标价低 {discount:g}%）",
-        f"口碑：评论数 {format_metric(tp.get('comments'))}，好评率 {format_metric(good, suffix='%')}",
-        f"近 30 天订单：{format_metric(orders)}",
-    ]
-    promotions = tp.get("promotions") or []
-    if promotions:
-        evidence.append("接口列出的优惠券（可用性与叠加条件以结算页为准）：" + "、".join(promotions))
-    if alternative:
-        evidence.append(f"同品类较低价候选：{alternative['name'][:32]}，到手价 ¥{alternative['coupon_price']:g}，请核对规格。")
 
     # ===== 渲染 =====
     rows = ""

@@ -111,7 +111,19 @@
   .kv .k { color: var(--muted); display: inline-block; width: 64px; }
   .item-img { width: 100%; border-radius: 10px; border: 1px solid var(--border); }
   .item-link { display: inline-block; margin-top: 10px; color: var(--primary); font-size: 13px; text-decoration: none; }
-  @media (max-width: 640px) { .item-grid { grid-template-columns: 1fr; } }
+  .wl-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; }
+  .wl-actions { grid-column: 1 / -1; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .btn-sub {
+    background: #fff; color: var(--primary); border: 1px solid var(--primary);
+    padding: 10px 18px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .btn-del {
+    background: #fff; color: var(--red); border: 1px solid #F3C8BC;
+    padding: 5px 10px; border-radius: 7px; font-size: 12px; cursor: pointer;
+  }
+  .tag-ok { color: var(--primary); background: var(--light); padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+  .tag-warn { color: var(--coral); background: #FDF0EC; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+  @media (max-width: 640px) { .item-grid, .wl-form { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -126,6 +138,7 @@
     <button data-mode="tbk" class="active">淘宝搜索</button>
     <button data-mode="item">淘宝单品</button>
     <button data-mode="jd">京东精选</button>
+    <button data-mode="watchlist">采集清单</button>
   </div>
 
   <div class="controls" id="ctl-tbk">
@@ -142,6 +155,18 @@
     <button class="ch" data-elite="2">2 · 京粉精选</button>
     <button class="ch" data-elite="3">3 · 更多</button>
     <button class="go" id="jd-go">加载</button>
+  </div>
+  <div class="controls hidden" id="ctl-watchlist">
+    <div class="wl-form">
+      <input id="wl-id" placeholder="淘宝商品 ID 或商品链接（必填）" />
+      <input id="wl-name" placeholder="商品名备注（可选）" />
+      <input id="wl-spec" placeholder="已核对的规格/套餐（与优惠条件同填或同空）" />
+      <input id="wl-elig" placeholder="已核对的优惠条件（与规格同填或同空）" />
+      <div class="wl-actions">
+        <button class="go" id="wl-add">添加到清单</button>
+        <button class="btn-sub" id="wl-collect">一键采集全部</button>
+      </div>
+    </div>
   </div>
 
   <div id="status"></div>
@@ -162,6 +187,14 @@
 
   async function getJSON(url) {
     const r = await fetch(url);
+    return r.json();
+  }
+  async function postJSON(url, body) {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
     return r.json();
   }
 
@@ -192,7 +225,9 @@
       $("#ctl-tbk").classList.toggle("hidden", mode !== "tbk");
       $("#ctl-item").classList.toggle("hidden", mode !== "item");
       $("#ctl-jd").classList.toggle("hidden", mode !== "jd");
+      $("#ctl-watchlist").classList.toggle("hidden", mode !== "watchlist");
       $("#result").innerHTML = "";
+      if (mode === "watchlist") loadWatchlist();
     });
   });
 
@@ -204,21 +239,6 @@
     });
   });
 
-  function renderRow(r, idx) {
-    const img = fixImg(r.product && r.product.pict_url);
-    const imgTag = img ? '<img class="p-img" src="' + esc(img) + '" loading="lazy">' : "";
-    return '<tr>' +
-      '<td>' + idx + "</td>" +
-      '<td><div class="p-name">' + imgTag + " " + esc(r.name) + "</div></td>" +
-      '<td>' + yuan(r.price) + "</td>" +
-      '<td class="price">' + yuan(r.coupon_price) + "</td>" +
-      '<td class="disc">' + (r.discount_pct != null ? r.discount_pct + "%" : "") + "</td>" +
-      '<td>' + num(r.volume) + "</td>" +
-      '<td>' + (r.commission_rate != null ? r.commission_rate + "%" : "未知") + "</td>" +
-      '<td class="price">' + r.worth_score + "</td>" +
-      "</tr>";
-  }
-
   function renderRankTable(result, jd) {
     const head = jd
       ? "<th>#</th><th>商品</th><th>标价</th><th>券后</th><th>折扣</th><th>佣金</th><th>30天单</th><th>好评</th><th>划算分</th>"
@@ -227,17 +247,18 @@
       const img = fixImg(r.product && r.product.pict_url);
       const imgTag = img ? '<img class="p-img" src="' + esc(img) + '" loading="lazy">' : "";
       const good = r.product && r.product.good_rate;
-      const extra = jd
-        ? '<td>' + (good != null ? good + "%" : "未知") + "</td>"
-        : "";
+      const commCell = '<td>' + (r.commission_rate != null ? r.commission_rate + "%" : "未知") + "</td>";
+      const volCell = '<td>' + num(r.volume) + "</td>";
+      const middleCols = jd
+        ? commCell + volCell + '<td>' + (good != null ? good + "%" : "未知") + "</td>"
+        : volCell + commCell;
       return '<tr>' +
         '<td>' + (i + 1) + "</td>" +
         '<td><div class="p-name">' + imgTag + " " + esc(r.name) + "</div></td>" +
         '<td>' + yuan(r.price) + "</td>" +
         '<td class="price">' + yuan(r.coupon_price) + "</td>" +
         '<td class="disc">' + (r.discount_pct != null ? r.discount_pct + "%" : "") + "</td>" +
-        '<td>' + (r.commission_rate != null ? r.commission_rate + "%" : "未知") + "</td>" +
-        '<td>' + num(r.volume) + "</td>" + extra +
+        middleCols +
         '<td class="price">' + r.worth_score + "</td>" +
         "</tr>";
     }).join("");
@@ -342,9 +363,102 @@
     return res;
   });
 
+  function renderWatchlist(items, collectReport) {
+    let html = "";
+    if (collectReport) {
+      const rows = (collectReport.results || []).map(r =>
+        '<li>' + esc(r.name || r.item_id) + '（' + esc(r.item_id) + '）：' +
+        (r.ok ? '已记录，同条件可比 ' + r.history + ' 条' : '失败：' + esc(r.error || "未知错误")) +
+        '</li>'
+      ).join("");
+      html += '<div class="card">' +
+        '<div style="font-size:14px;font-weight:600;margin-bottom:8px">采集结果：成功 ' +
+        collectReport.succeeded + ' 件，失败 ' + collectReport.failed + ' 件</div>' +
+        '<ul class="ev-list">' + rows + '</ul></div>';
+    }
+    if (!items.length) {
+      html += '<div class="card muted">采集清单为空，请在上方输入商品 ID 或链接添加。</div>';
+      $("#result").innerHTML = html;
+      return;
+    }
+    const rows = items.map((it, i) => {
+      const confirmed = !!(it.specification && it.eligibility);
+      const badge = confirmed
+        ? '<span class="tag-ok">已核对</span>'
+        : '<span class="tag-warn">未核对</span>';
+      return '<tr>' +
+        '<td>' + (i + 1) + '</td>' +
+        '<td>' + esc(it.name || it.item_id) + '<div class="muted" style="font-size:11px">' + esc(it.item_id) + '</div></td>' +
+        '<td>' + badge + '</td>' +
+        '<td>' + esc(it.specification || "—") + '</td>' +
+        '<td>' + esc(it.eligibility || "—") + '</td>' +
+        '<td><button class="btn-del" data-del-id="' + esc(it.item_id) + '">删除</button></td>' +
+        '</tr>';
+    }).join("");
+    html += '<div class="card">' +
+      '<div style="font-size:15px;font-weight:600;margin-bottom:12px">每日采集清单 · 共 ' + items.length + ' 件</div>' +
+      '<table><thead><tr><th>#</th><th>商品 / ID</th><th>状态</th><th>规格</th><th>优惠条件</th><th>操作</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table>' +
+      '<div class="section-tip">提示：规格与优惠条件需人工核对后同时填写，才会进入可比历史价序列；全部留空时记录仍会保存但不用于高位判断。</div>' +
+      '</div>';
+    $("#result").innerHTML = html;
+    document.querySelectorAll("[data-del-id]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const res = await postJSON("/api/watchlist/delete", { item_id: btn.dataset.delId });
+        if (res.ok) renderWatchlist(res.data.items);
+        else showError(res.error);
+      });
+    });
+  }
+
+  async function loadWatchlist() {
+    $("#result").innerHTML = '<div class="loading">正在读取采集清单…</div>';
+    try {
+      const res = await getJSON("/api/watchlist");
+      if (res.ok) renderWatchlist(res.data.items);
+      else showError(res.error);
+    } catch (e) {
+      showError("读取失败：" + e.message);
+    }
+  }
+
   // 回车触发
   $("#tbk-kw").addEventListener("keydown", e => { if (e.key === "Enter") $("#tbk-go").click(); });
   $("#item-id").addEventListener("keydown", e => { if (e.key === "Enter") $("#item-go").click(); });
+  $("#wl-add").addEventListener("click", async () => {
+    const body = {
+      item_id: $("#wl-id").value.trim(),
+      name: $("#wl-name").value.trim(),
+      specification: $("#wl-spec").value.trim(),
+      eligibility: $("#wl-elig").value.trim(),
+    };
+    const res = await postJSON("/api/watchlist/add", body);
+    if (res.ok) {
+      $("#wl-id").value = "";
+      $("#wl-name").value = "";
+      $("#wl-spec").value = "";
+      $("#wl-elig").value = "";
+      renderWatchlist(res.data.items);
+    } else {
+      showError(res.error);
+    }
+  });
+  $("#wl-collect").addEventListener("click", async () => {
+    $("#result").innerHTML = '<div class="loading">正在采集清单内全部商品价格，请稍候…</div>';
+    try {
+      const [collectRes, listRes] = await Promise.all([
+        postJSON("/api/watchlist/collect", {}),
+        getJSON("/api/watchlist"),
+      ]);
+      if (!collectRes.ok) {
+        showError(collectRes.error);
+        return;
+      }
+      renderWatchlist(listRes.ok ? listRes.data.items : [], collectRes.data);
+    } catch (e) {
+      showError("采集失败：" + e.message);
+    }
+  });
 
   loadStatus();
 </script>
