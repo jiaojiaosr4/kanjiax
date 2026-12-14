@@ -16,6 +16,8 @@
 import json
 import os
 import sys
+import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -210,6 +212,57 @@ def api_health(query=None):
     return {"ok": True}
 
 
+class TTLCache:
+    """线程安全的简易内存缓存：同一查询短时间内不重复消耗联盟接口额度。"""
+
+    def __init__(self, ttl=600, max_items=200):
+        self.ttl, self.max_items, self._data = ttl, max_items, {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            hit = self._data.get(key)
+            if hit and hit[0] > time.time():
+                return hit[1]
+            self._data.pop(key, None)
+        return None
+
+    def set(self, key, value):
+        with self._lock:
+            if len(self._data) >= self.max_items:
+                self._data.pop(next(iter(self._data)))
+            self._data[key] = (time.time() + self.ttl, value)
+
+
+class RateLimiter:
+    """按 IP 的滑动窗口限流，保护公网站点的联盟接口额度。"""
+
+    def __init__(self, limit=20, window=60):
+        self.limit, self.window, self._hits = limit, window, {}
+        self._lock = threading.Lock()
+
+    def allow(self, ip):
+        now = time.time()
+        with self._lock:
+            hits = [t for t in self._hits.get(ip, []) if now - t < self.window]
+            if len(hits) >= self.limit:
+                self._hits[ip] = hits
+                return False
+            hits.append(now)
+            self._hits[ip] = hits
+            return True
+
+
+CACHE = TTLCache()
+LIMITER = RateLimiter()
+LIVE_PATHS = {"/api/tbk", "/api/item", "/api/jd"}
+
+
+def read_only():
+    """公网部署时设 KANJIAX_READONLY=1，禁止匿名访客改清单、触发采集。"""
+    return os.environ.get("KANJIAX_READONLY") == "1"
+
+
 GET_ROUTES = {
     "/healthz": api_health,
     "/api/status": api_status,
@@ -243,16 +296,33 @@ class Handler(BaseHTTPRequestHandler):
         if handler is None:
             self._json({"ok": False, "error": "未知接口"}, status=404)
             return
+        if path in LIVE_PATHS:
+            ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            if not LIMITER.allow(ip):
+                self._json({"ok": False, "error": "查询太频繁，请一分钟后再试"}, status=429)
+                return
+            cache_key = (path, tuple(sorted((k, tuple(v)) for k, v in query.items())))
+            cached = CACHE.get(cache_key)
+            if cached is not None:
+                self._json(cached)
+                return
         try:
-            self._json(handler(query))
+            result = handler(query)
         except Exception as error:  # 网络 / 接口异常，转成友好 JSON 返回给前端
             self._json({"ok": False, "error": str(error)}, status=500)
+            return
+        if path in LIVE_PATHS and isinstance(result, dict) and result.get("ok"):
+            CACHE.set(cache_key, result)
+        self._json(result)
 
     def do_POST(self):
         parsed = urlparse(self.path)
         handler = POST_ROUTES.get(parsed.path)
         if handler is None:
             self._json({"ok": False, "error": "未知接口"}, status=404)
+            return
+        if read_only():
+            self._json({"ok": False, "error": "线上演示站为只读模式，清单管理请在本地运行"}, status=403)
             return
         try:
             length = int(self.headers.get("Content-Length") or "0")

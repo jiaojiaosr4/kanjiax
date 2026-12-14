@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 
 from engine import read_number, read_price
+from net import fetch_json
 
 
 def mapping(value):
@@ -200,8 +201,7 @@ class TbkAdapter:
         all_params["sign"] = self._sign(all_params)
         url = self.GATEWAY + "?" + urllib.parse.urlencode(all_params)
         req = urllib.request.Request(url, headers={"User-Agent": "KanjiaX/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return fetch_json(req, service="淘宝联盟")
 
     def search(self, keyword, page_size=20):
         """关键词搜索淘宝商品，返回真实价格、券后价、佣金、销量。

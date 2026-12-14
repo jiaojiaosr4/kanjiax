@@ -7,6 +7,8 @@ services:
     startCommand: python web.py --no-browser --host 0.0.0.0
     healthCheckPath: /healthz
     envVars:
+      - key: KANJIAX_READONLY
+        value: "1"
       - key: TBK_APP_KEY
         sync: false
       - key: TBK_APP_SECRET

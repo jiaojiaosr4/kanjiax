@@ -23,6 +23,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from net import fetch_json
 from datetime import datetime, timedelta, timezone
 
 from adapter import collect_products, identifier, mapping, read_config, records, text_value
@@ -92,11 +93,7 @@ class JdAdapter:
         params["sign"] = self._sign(params)
         url = GATEWAY + "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"User-Agent": "kanjiax/1.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-            raise RuntimeError(f"京东联盟请求失败：{exc}") from exc
+        data = fetch_json(req, service="京东联盟")
         if not isinstance(data, dict):
             raise RuntimeError("京东联盟 API 返回结构异常")
         if "error_response" in data:
