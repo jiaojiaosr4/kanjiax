@@ -58,6 +58,51 @@ class FakeAdapter:
 
 
 class CollectTests(unittest.TestCase):
+    def test_permission_error_is_not_retried_as_empty_result(self):
+        adapter = TbkAdapter("test", "test", "1")
+        denied = {"error_response": {"code": 11, "sub_code": "permission-denied", "sub_msg": "无权限"}}
+        with patch.object(adapter, "_call", return_value=denied) as call, \
+                patch("collect_prices.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "无权限"):
+                collect_prices.query_item(adapter, "12345")
+            call.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_recheck_no_result_then_record_rotated_id(self):
+        requested = "xWbeg99sktqad9x5yOiQbxsAt9-djGP3KNH0Pkr4wRvHW3"
+        returned = "6GNedK5f8tGR358y2ri4RbSot3-zDAodoZyFBVkPK3OQUJo"
+        item = {"item_id": returned, "item_basic_info": {"title": "洗衣皂"},
+                "price_promotion_info": {"final_promotion_price": "6.88"}}
+        empty = {"error_response": {"code": 15, "sub_code": "50001", "sub_msg": "暂无商品"}}
+        valid = {"tbk_item_info_upgrade_get_response": {"results": {"tbk_item_detail": [item]}}}
+        adapter = TbkAdapter("test", "test", "1")
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()), \
+                patch("collect_prices.time.sleep"), patch.object(adapter, "_call", side_effect=[empty, valid]) as call:
+            results = collect_prices.collect([entry(requested)], adapter, Path(folder, "db.sqlite3"))
+            self.assertEqual([c.args[1]["item_id"] for c in call.call_args_list], [requested, requested])
+            self.assertTrue(results[0]["ok"])
+            self.assertEqual(results[0]["observation"]["item_id"], requested)
+            self.assertEqual(results[0]["observation"]["response_id"], returned)
+            self.assertEqual(results[0]["observation"]["checkout_price"], 6.88)
+
+    def test_stale_product_keeps_history_and_does_not_publish_old_file(self):
+        adapter = TbkAdapter("test", "test", "1")
+        empty = {"error_response": {"code": 15, "sub_code": 50001, "sub_msg": "无结果"}}
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()), \
+                patch.dict(os.environ, {"GITHUB_OUTPUT": "outputs"}), patch("collect_prices.time.sleep"), \
+                patch.object(collect_prices, "load_adapter", return_value=adapter), \
+                patch.object(adapter, "_call", return_value=empty) as call, \
+                patch.object(adapter, "search", return_value=[product("other")]) as search:
+            old = archive_observations("history", [make_observation(product("old"))])
+            watchlist = [{**entry("old"), "name": "儿童牙刷 F2"}]
+            Path("watchlist.json").write_text(json.dumps(watchlist), encoding="utf-8")
+            Path("outputs").touch()
+            self.assertEqual(collect_prices.main(["--archive-dir", "history", "--strict"]), 1)
+            self.assertEqual(call.call_count, 2)
+            search.assert_called_once_with("儿童牙刷", page_size=5)
+            self.assertEqual(list(Path("history").glob("*.json")), [old])
+            self.assertEqual(Path("outputs").read_text(), "")
+
     def test_single_dynamic_taobao_id_stays_stable_when_reencoded(self):
         requested = "xWbeg99sktqad9x5yOiQbxsAt9-djGP3KNH0Pkr4wRvHW3"
         item = {"item_id": "response-id", "item_basic_info": {"title": "洗衣皂"},
@@ -90,7 +135,8 @@ class CollectTests(unittest.TestCase):
     def test_total_failure_returns_error_without_archive(self):
         with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
             Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
-            with patch.object(collect_prices, "load_adapter", return_value=FakeAdapter()):
+            with patch.object(collect_prices, "load_adapter", return_value=FakeAdapter()), \
+                    patch("collect_prices.time.sleep"):
                 code = collect_prices.main(["--archive-dir", "history"])
             self.assertNotEqual(code, 0)
             self.assertFalse(Path("history").exists())
@@ -100,10 +146,12 @@ class CollectTests(unittest.TestCase):
         adapter = FakeAdapter({"a": [item]}, errors={"b": "接口超时"})
         with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
             Path("watchlist.json").write_text(json.dumps([entry("a"), entry("b")]), encoding="utf-8")
-            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+            with patch.object(collect_prices, "load_adapter", return_value=adapter), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": "outputs"}):
                 code = collect_prices.main(["--archive-dir", "history", "--strict"])
             self.assertNotEqual(code, 0)
             archive, = Path("history").glob("*.json")
+            self.assertEqual(Path("outputs").read_text().strip(), f"archive_name={archive.name}")
             quote, = json.loads(archive.read_text(encoding="utf-8"))
             self.assertEqual(quote["item_id"], "a")
             self.assertEqual(quote["promotions"], ["满100减30"])
@@ -125,7 +173,8 @@ class CollectTests(unittest.TestCase):
             archive_observations("history", previous)
             Path("watchlist.json").write_text(json.dumps([entry("a", **conditions)]), encoding="utf-8")
             adapter = FakeAdapter({"a": [product("a", coupon_price=80)]})
-            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+            with patch.object(collect_prices, "load_adapter", return_value=adapter), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": ""}):
                 code = collect_prices.main(["--archive-dir", "history", "--strict"])
             self.assertEqual(code, 0)
             self.assertEqual(len(list(Path("history").glob("*.json"))), 2)

@@ -95,12 +95,18 @@ def _promotions(price_info):
     return [description for description in descriptions if description]
 
 
+class TbkNoResults(RuntimeError):
+    """淘宝联盟明确返回无结果，区别于权限、网络和数据格式错误。"""
+
+
 def _taobao_records(response, response_key, container_key, records_key):
     if "error_response" in mapping(response):
         error = mapping(response["error_response"])
-        raise RuntimeError(
-            f"淘宝联盟返回错误：code={error.get('code')} {error.get('sub_code', '')} {error.get('sub_msg', '')}"
-        )
+        sub_code = str(error.get("sub_code", "")).strip()
+        message = f"淘宝联盟返回错误：code={error.get('code')} {sub_code} {error.get('sub_msg', '')}"
+        if sub_code == "50001":
+            raise TbkNoResults(message)
+        raise RuntimeError(message)
     data = mapping(response).get(response_key)
     if not isinstance(data, dict):
         raise RuntimeError("淘宝联盟响应结构异常")

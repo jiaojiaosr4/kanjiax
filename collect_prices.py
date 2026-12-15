@@ -14,10 +14,12 @@
 
 import argparse
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
-from adapter import TbkAdapter
+from adapter import TbkAdapter, TbkNoResults
 from price_history import archive_observations, make_observation, restore_recent, save_observation
 
 
@@ -48,6 +50,22 @@ def load_watchlist(path):
     return entries
 
 
+def query_item(adapter, item_id):
+    """只对无结果的单品复查一次，网络重试由 net.py 处理。"""
+    try:
+        products = adapter.item_info(item_id)
+        if products:
+            return products
+    except TbkNoResults:
+        pass
+    print(f"商品 {item_id} 暂无结果，稍后复查一次")
+    time.sleep(1)
+    products = adapter.item_info(item_id)
+    if not products:
+        raise TbkNoResults("淘宝联盟未返回此商品的推广数据")
+    return products
+
+
 def collect(watchlist, adapter, database):
     """逐个查询并记录价格，单个失败不影响其余商品，返回每个商品的结果。"""
     results = []
@@ -60,9 +78,7 @@ def collect(watchlist, adapter, database):
         try:
             if bool(specification) != bool(eligibility):
                 raise ValueError("规格与优惠条件必须同时填写或同时留空")
-            products = adapter.item_info(item_id)
-            if not products:
-                raise RuntimeError("淘宝联盟未返回此商品的推广数据")
+            products = query_item(adapter, item_id)
             matches = [p for p in products if str(p.get("id") or "").strip() == item_id]
             if len(matches) != 1:
                 raise ValueError("接口未返回唯一匹配的商品 ID，已跳过")
@@ -77,7 +93,8 @@ def collect(watchlist, adapter, database):
             print(f"已记录 {label}，到手价 ¥{observation['checkout_price']:.2f}，{status}")
         except Exception as error:
             results.append({"item_id": item_id, "name": name, "ok": False,
-                            "history": 0, "error": str(error)})
+                            "history": 0, "error": str(error),
+                            "no_results": isinstance(error, TbkNoResults)})
             print(f"采集失败 {label}：{error}")
     return results
 
@@ -98,7 +115,7 @@ def load_adapter():
 def suggest_replacements(results, adapter):
     """仅为无结果的清单项列出候选，保留原失败状态和商品历史。"""
     for result in results:
-        if result["ok"] or "50001 无结果" not in result["error"]:
+        if not result.get("no_results") or result["name"] == result["item_id"]:
             continue
         keyword = result["name"].split()[0]
         try:
@@ -150,6 +167,9 @@ def main(argv=None):
     failed = len(results) - succeeded
     if args.archive_dir and observations:
         path = archive_observations(args.archive_dir, observations)
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                print(f"archive_name={path.name}", file=output)
         print(f"已归档 {succeeded} 件至 {path}")
     print(f"采集完成：成功 {succeeded} 件，失败 {failed} 件")
     if args.archive_dir and failed:

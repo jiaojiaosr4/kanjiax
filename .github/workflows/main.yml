@@ -36,7 +36,9 @@ jobs:
           python-version: "3.11"
 
       - name: 校验采集清单
-        run: python collect_prices.py --dry-run
+        run: |
+          python -m unittest discover -s tests -p test_collect.py
+          python collect_prices.py --dry-run
 
       - name: 采集并归档淘宝报价
         id: collect
@@ -48,11 +50,13 @@ jobs:
 
       # 部分商品失败时保留其余报价，采集步骤仍显示失败。
       - name: 提交本次成功报价
-        if: ${{ !cancelled() && steps.collect.outcome != 'skipped' && hashFiles('history/*.json') != '' }}
+        if: ${{ !cancelled() && steps.collect.outputs.archive_name != '' }}
+        env:
+          ARCHIVE_NAME: ${{ steps.collect.outputs.archive_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- 'history/*.json'
+          git add -- "history/$ARCHIVE_NAME"
           if git diff --cached --quiet; then
             echo "::error::本次没有生成价格归档"
             exit 1
@@ -62,9 +66,9 @@ jobs:
           git push origin HEAD:main
 
       - name: 失败时备份报价文件
-        if: failure()
+        if: failure() && steps.collect.outputs.archive_name != ''
         uses: actions/upload-artifact@v4
         with:
           name: price-history-${{ github.run_id }}
-          path: history/*.json
-          if-no-files-found: ignore
+          path: history/${{ steps.collect.outputs.archive_name }}
+          if-no-files-found: error
