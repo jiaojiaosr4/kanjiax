@@ -18,27 +18,33 @@ import sys
 from pathlib import Path
 
 from adapter import TbkAdapter
-from price_history import record_price
+from price_history import archive_observations, make_observation, restore_recent, save_observation
 
 
 def load_watchlist(path):
-    """读取采集清单，规整为字段齐全的条目列表（缺少 item_id 的跳过）。"""
+    """清单错误应明确报告，避免静默漏采或重复计数。"""
     with Path(path).open(encoding="utf-8-sig") as handle:
         data = json.load(handle)
     if not isinstance(data, list):
         raise ValueError(f"{path} 必须是 JSON 数组")
     entries = []
-    for raw in data:
-        if not isinstance(raw, dict):
-            continue
+    seen = set()
+    for position, raw in enumerate(data, 1):
+        if not isinstance(raw, dict) or not str(raw.get("item_id") or "").strip():
+            raise ValueError(f"第 {position} 项缺少商品 ID")
+        for field in ("specification", "eligibility"):
+            if not isinstance(raw.get(field, ""), str):
+                raise ValueError(f"第 {position} 项的 {field} 应为文本")
         entry = {
             "item_id": str(raw.get("item_id") or "").strip(),
             "name": str(raw.get("name") or "").strip(),
             "specification": str(raw.get("specification") or "").strip(),
             "eligibility": str(raw.get("eligibility") or "").strip(),
         }
-        if entry["item_id"]:
-            entries.append(entry)
+        if entry["item_id"] in seen:
+            raise ValueError(f"第 {position} 项的商品 ID 重复")
+        seen.add(entry["item_id"])
+        entries.append(entry)
     return entries
 
 
@@ -52,16 +58,23 @@ def collect(watchlist, adapter, database):
         eligibility = entry["eligibility"]
         label = f"{name}（{item_id}）"
         try:
-            if not specification or not eligibility:
-                print(f"未核对规格/条件，今日记录不计入可比序列：{label}")
+            if bool(specification) != bool(eligibility):
+                raise ValueError("规格与优惠条件必须同时填写或同时留空")
             products = adapter.item_info(item_id)
             if not products:
                 raise RuntimeError("淘宝联盟未返回此商品的推广数据")
-            history = record_price(products[0], specification=specification,
-                                   eligibility=eligibility, database=database)
+            matches = [p for p in products if str(p.get("id") or "").strip() == item_id]
+            if len(matches) != 1:
+                raise ValueError("接口未返回唯一匹配的商品 ID，已跳过")
+            observation = make_observation(matches[0], specification=specification,
+                                           eligibility=eligibility)
+            history = save_observation(observation, database)
+            comparable_days = len(history) if specification else 0
             results.append({"item_id": item_id, "name": name, "ok": True,
-                            "history": len(history)})
-            print(f"已记录 {label}，同条件可比记录 {len(history)} 条")
+                            "history": comparable_days, "observation": observation})
+            status = (f"同条件可比 {comparable_days} 天" if specification
+                      else "规格及优惠资格待核对，仅保存报价")
+            print(f"已记录 {label}，到手价 ¥{observation['checkout_price']:.2f}，{status}")
         except Exception as error:
             results.append({"item_id": item_id, "name": name, "ok": False,
                             "history": 0, "error": str(error)})
@@ -87,6 +100,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="只打印清单与核对状态，不联网、不写库")
     parser.add_argument("--db", default="price_history.sqlite3", metavar="路径", help="价格记录数据库文件")
     parser.add_argument("--watchlist", default="watchlist.json", metavar="路径", help="采集清单 JSON 文件")
+    parser.add_argument("--archive-dir", type=Path, help="恢复近 30 天的归档，并保存本次成功报价")
+    parser.add_argument("--strict", action="store_true", help="部分失败也以非零状态退出，保留成功报价")
     args = parser.parse_args(argv)
 
     try:
@@ -95,8 +110,14 @@ def main(argv=None):
         print(f"读取清单失败：{error}", file=sys.stderr)
         return 1
 
+    if not watchlist:
+        print("采集清单为空", file=sys.stderr)
+        return 1
     if args.dry_run:
         print_dry_run(watchlist, args.watchlist)
+        if any(bool(row["specification"]) != bool(row["eligibility"]) for row in watchlist):
+            print("规格与优惠条件必须同时填写或同时留空", file=sys.stderr)
+            return 1
         return 0
 
     adapter = load_adapter()
@@ -105,10 +126,18 @@ def main(argv=None):
               file=sys.stderr)
         return 1
 
+    if args.archive_dir:
+        restore_recent(args.archive_dir, args.db)
     results = collect(watchlist, adapter, args.db)
-    succeeded = sum(1 for result in results if result["ok"])
+    observations = [result["observation"] for result in results if result["ok"]]
+    succeeded = len(observations)
     failed = len(results) - succeeded
+    if args.archive_dir and observations:
+        path = archive_observations(args.archive_dir, observations)
+        print(f"已归档 {succeeded} 件至 {path}")
     print(f"采集完成：成功 {succeeded} 件，失败 {failed} 件")
+    if not succeeded or (args.strict and failed):
+        return 1
     return 0
 
 

@@ -3,39 +3,65 @@ on:
   schedule:
     # UTC 时间，对应北京时间 10:00 是 UTC 2:00
     - cron: '0 2 * * *'
-  workflow_dispatch: # 允许手动点按钮触发测试
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - watchlist.json
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-price-collection
+  cancel-in-progress: false
 
 jobs:
   crawl:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
         with:
-          persist-credentials: true
+          ref: main
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-     
+      - name: 校验采集清单
+        run: python collect_prices.py --dry-run
 
-      - name: 运行采集脚本
+      - name: 采集并归档淘宝报价
+        id: collect
         env:
           TBK_APP_KEY: ${{ secrets.TBK_APP_KEY }}
           TBK_APP_SECRET: ${{ secrets.TBK_APP_SECRET }}
           TBK_ADZONE_ID: ${{ secrets.TBK_ADZONE_ID }}
-          JD_APP_KEY: ${{ secrets.JD_APP_KEY }}
-          JD_APP_SECRET: ${{ secrets.JD_APP_SECRET }}
-          JD_UNION_ID: ${{ secrets.JD_UNION_ID }}
-        run: |
-          python collect_prices.py
+        run: python collect_prices.py --archive-dir history --strict
 
-      - name: 提交更新后的价格文件
+      # 部分商品失败时保留其余报价，采集步骤仍显示失败。
+      - name: 提交本次成功报价
+        if: ${{ !cancelled() && steps.collect.outcome != 'skipped' }}
         run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "actions@github.com"
-          git add .
-          git commit -m "自动更新价格历史" || echo "没有新数据，跳过提交"
-          git push
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- 'history/*.json'
+          if git diff --cached --quiet; then
+            echo "::error::本次没有生成价格归档"
+            exit 1
+          fi
+          git commit -m "更新淘宝价格记录 #${{ github.run_number }}"
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: 失败时备份报价文件
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: price-history-${{ github.run_id }}
+          path: history/*.json
+          if-no-files-found: ignore

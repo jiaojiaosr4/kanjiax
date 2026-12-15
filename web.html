@@ -164,6 +164,7 @@
       <input id="wl-elig" placeholder="已核对的优惠条件（与规格同填或同空）" />
       <div class="wl-actions">
         <button class="go" id="wl-add">添加到清单</button>
+        <button class="btn-sub" id="wl-cancel" hidden>取消编辑</button>
         <button class="btn-sub" id="wl-collect">一键采集全部</button>
       </div>
     </div>
@@ -363,14 +364,29 @@
     return res;
   });
 
+  function editWatchlistItem(item) {
+    $("#wl-id").readOnly = !!item;
+    $("#wl-id").value = item?.item_id || "";
+    $("#wl-name").value = item?.name || "";
+    $("#wl-spec").value = item?.specification || "";
+    $("#wl-elig").value = item?.eligibility || "";
+    $("#wl-add").textContent = item ? "保存核对信息" : "添加到清单";
+    $("#wl-cancel").hidden = !item;
+    if (item) $("#wl-spec").focus();
+  }
+  $("#wl-cancel").addEventListener("click", () => editWatchlistItem(null));
+
   function renderWatchlist(items, collectReport) {
     let html = "";
     if (collectReport) {
-      const rows = (collectReport.results || []).map(r =>
-        '<li>' + esc(r.name || r.item_id) + '（' + esc(r.item_id) + '）：' +
-        (r.ok ? '已记录，同条件可比 ' + r.history + ' 条' : '失败：' + esc(r.error || "未知错误")) +
-        '</li>'
-      ).join("");
+      const rows = collectReport.results.map(r => {
+        if (!r.ok) return '<li>' + esc(r.name || r.item_id) + ' · 失败　' + esc(r.error) + '</li>';
+        const quote = r.observation;
+        const status = r.history ? '同条件可比 ' + r.history + ' 天' : '规格及优惠资格待核对';
+        const promotions = quote.promotions.join("、") || "接口未列出促销";
+        return '<li>' + esc(quote.title || r.name) + ' · ' + yuan(quote.checkout_price) +
+          ' · ' + esc(promotions) + ' · ' + status + '</li>';
+      }).join("");
       html += '<div class="card">' +
         '<div style="font-size:14px;font-weight:600;margin-bottom:8px">采集结果：成功 ' +
         collectReport.succeeded + ' 件，失败 ' + collectReport.failed + ' 件</div>' +
@@ -392,21 +408,26 @@
         '<td>' + badge + '</td>' +
         '<td>' + esc(it.specification || "—") + '</td>' +
         '<td>' + esc(it.eligibility || "—") + '</td>' +
-        '<td><button class="btn-del" data-del-id="' + esc(it.item_id) + '">删除</button></td>' +
+        '<td><button class="btn-sub" data-edit-index="' + i + '">核对</button> ' +
+        '<button class="btn-del" data-del-id="' + esc(it.item_id) + '">删除</button></td>' +
         '</tr>';
     }).join("");
     html += '<div class="card">' +
       '<div style="font-size:15px;font-weight:600;margin-bottom:12px">每日采集清单 · 共 ' + items.length + ' 件</div>' +
       '<table><thead><tr><th>#</th><th>商品 / ID</th><th>状态</th><th>规格</th><th>优惠条件</th><th>操作</th></tr></thead>' +
       '<tbody>' + rows + '</tbody></table>' +
-      '<div class="section-tip">提示：规格与优惠条件需人工核对后同时填写，才会进入可比历史价序列；全部留空时记录仍会保存但不用于高位判断。</div>' +
+      '<div class="section-tip">请对照商品页和结算页填写规格及优惠资格。两项留空时仅保存报价。此处编辑本地清单，GitHub 定时采集读取主分支上的清单。</div>' +
       '</div>';
     $("#result").innerHTML = html;
+    document.querySelectorAll("[data-edit-index]").forEach(btn => {
+      btn.addEventListener("click", () => editWatchlistItem(items[Number(btn.dataset.editIndex)]));
+    });
     document.querySelectorAll("[data-del-id]").forEach(btn => {
       btn.addEventListener("click", async () => {
         const res = await postJSON("/api/watchlist/delete", { item_id: btn.dataset.delId });
-        if (res.ok) renderWatchlist(res.data.items);
-        else showError(res.error);
+        if (!res.ok) return showError(res.error);
+        if ($("#wl-id").value === btn.dataset.delId) editWatchlistItem(null);
+        renderWatchlist(res.data.items);
       });
     });
   }
@@ -432,12 +453,10 @@
       specification: $("#wl-spec").value.trim(),
       eligibility: $("#wl-elig").value.trim(),
     };
-    const res = await postJSON("/api/watchlist/add", body);
+    const path = $("#wl-id").readOnly ? "/api/watchlist/update" : "/api/watchlist/add";
+    const res = await postJSON(path, body);
     if (res.ok) {
-      $("#wl-id").value = "";
-      $("#wl-name").value = "";
-      $("#wl-spec").value = "";
-      $("#wl-elig").value = "";
+      editWatchlistItem(null);
       renderWatchlist(res.data.items);
     } else {
       showError(res.error);
@@ -450,7 +469,7 @@
         postJSON("/api/watchlist/collect", {}),
         getJSON("/api/watchlist"),
       ]);
-      if (!collectRes.ok) {
+      if (!collectRes.data) {
         showError(collectRes.error);
         return;
       }

@@ -4,6 +4,8 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from engine import read_price
 
@@ -39,18 +41,15 @@ def _ensure_schema(connection):
         connection.execute("DROP TABLE legacy_price_observations")
 
 
-def record_price(product, *, specification="", eligibility="",
-                 database="price_history.sqlite3", observed_at=None):
-    """保存今日到手价，返回近 30 日相同规格和优惠条件下的记录。"""
-    item_id = product.get("id")
+def make_observation(product, *, specification="", eligibility="", observed_at=None):
+    """只提取可归档的报价字段，保留核对规格和优惠时所需的接口原文。"""
+    item_id = str(product.get("id") or "").strip()
     checkout = read_price(product.get("coupon_price"))
-    if not item_id or checkout is None:
-        return []
-
-    now = observed_at or datetime.now(CHINA_TIME)
-    now = now.astimezone(CHINA_TIME)
-    day = now.date()
-    start = day - timedelta(days=29)
+    if not item_id:
+        raise ValueError("缺少商品 ID")
+    if checkout is None:
+        raise ValueError("缺少有效到手价")
+    now = (observed_at or datetime.now(CHINA_TIME)).astimezone(CHINA_TIME)
     specification, eligibility = specification.strip(), eligibility.strip()
     if bool(specification) != bool(eligibility):
         raise ValueError("记录可比历史价时需同时核对规格和优惠条件")
@@ -58,30 +57,108 @@ def record_price(product, *, specification="", eligibility="",
         text.strip() for text in product.get("promotions") or []
         if isinstance(text, str) and text.strip()
     })
-    promotion_data = json.dumps(promotions, ensure_ascii=False)
+    return {
+        "platform": product["platform"],
+        "item_id": item_id,
+        "title": product.get("name", ""),
+        "observed_at": now.isoformat(),
+        "listed_price": read_price(product.get("price")),
+        "checkout_price": checkout,
+        "price_source": product.get("price_source") or "",
+        "promotions": promotions,
+        "specification": specification,
+        "eligibility": eligibility,
+        "review_status": "清单已核对" if specification else "待核对规格和优惠资格",
+    }
+
+
+def _upsert(connection, observation):
+    day = datetime.fromisoformat(observation["observed_at"]).astimezone(CHINA_TIME).date()
+    specification = observation["specification"]
+    eligibility = observation["eligibility"]
+    promotions = observation["promotions"]
+    if bool(specification) != bool(eligibility) or not read_price(observation["checkout_price"]):
+        raise ValueError("价格记录缺少有效到手价或核对信息不完整")
     price_context = (
-        json.dumps([specification, eligibility, product.get("price_source") or "", promotions],
+        json.dumps([specification, eligibility, observation["price_source"], promotions],
                    ensure_ascii=False)
         if specification else ""
     )
-    key = (product["platform"], str(item_id), price_context)
+    key = (observation["platform"], observation["item_id"], price_context)
+    cursor = connection.execute("""
+        INSERT INTO price_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (platform, item_id, price_context, day) DO UPDATE SET
+            observed_at = excluded.observed_at,
+            listed_price = excluded.listed_price,
+            checkout_price = excluded.checkout_price,
+            promotions = excluded.promotions
+        WHERE excluded.observed_at >= price_observations.observed_at
+    """, (*key, day.isoformat(), observation["observed_at"], observation["listed_price"],
+          observation["checkout_price"], json.dumps(promotions, ensure_ascii=False)))
+    return key, day, cursor.rowcount
+
+
+def save_observation(observation, database, *, require_write=True):
+    """返回同一条件近 30 天的记录。定时采集要求本次写入生效。"""
 
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         _ensure_schema(connection)
-        connection.execute("""
-            INSERT INTO price_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (platform, item_id, price_context, day) DO UPDATE SET
-                observed_at = excluded.observed_at,
-                listed_price = excluded.listed_price,
-                checkout_price = excluded.checkout_price,
-                promotions = excluded.promotions
-            WHERE excluded.observed_at >= price_observations.observed_at
-        """, (*key, day.isoformat(), now.isoformat(), read_price(product.get("price")),
-              checkout, promotion_data))
+        key, day, written = _upsert(connection, observation)
+        if require_write and not written:
+            raise ValueError("已有更新的报价，本次未写入")
+        start = day - timedelta(days=29)
         rows = connection.execute("""
             SELECT day, checkout_price FROM price_observations
             WHERE platform = ? AND item_id = ? AND price_context = ? AND day BETWEEN ? AND ?
             ORDER BY day
         """, (*key, start.isoformat(), day.isoformat())).fetchall()
     return [{"date": day, "price": price} for day, price in rows]
+
+
+def record_price(product, *, specification="", eligibility="",
+                 database="price_history.sqlite3", observed_at=None):
+    """单品报告允许价格缺失，也可查看已保存的较新记录。"""
+    if not product.get("id") or read_price(product.get("coupon_price")) is None:
+        return []
+    observation = make_observation(product, specification=specification,
+                                   eligibility=eligibility, observed_at=observed_at)
+    return save_observation(observation, database, require_write=False)
+
+
+def write_json_atomic(target, data):
+    """仅在文件完整写入后替换清单或发布报价。"""
+    stream = NamedTemporaryFile(dir=target.parent, mode="w", encoding="utf-8", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def archive_observations(directory, observations):
+    """每批成功报价写入独立的 JSON，重跑时保留之前的批次。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(CHINA_TIME).strftime("%Y-%m-%dT%H%M%S-%f")
+    target = directory / f"{stamp}.json"
+    write_json_atomic(target, observations)
+    return target
+
+
+def restore_recent(directory, database):
+    """Actions 运行机每次从空库开始，按北京时间恢复最近 30 天的批次。"""
+    today = datetime.now(CHINA_TIME).date()
+    directory = Path(directory)
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_schema(connection)
+        for offset in range(30):
+            day = today - timedelta(days=offset)
+            for path in directory.glob(f"{day.isoformat()}T*.json"):
+                observations = json.loads(path.read_text(encoding="utf-8"))
+                for observation in observations:
+                    _upsert(connection, observation)

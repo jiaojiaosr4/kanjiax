@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import collect_prices
-from price_history import CHINA_TIME, record_price
+from price_history import CHINA_TIME, archive_observations, make_observation, record_price, restore_recent
 
 
 @contextmanager
@@ -57,6 +57,70 @@ class FakeAdapter:
 
 
 class CollectTests(unittest.TestCase):
+    def test_invalid_quotes_never_count_as_writes(self):
+        adapter = FakeAdapter({
+            "empty": [product("empty", coupon_price=None)],
+            "wrong": [product("another")],
+            "missing": [product("")],
+            "partial": [product("partial")],
+        })
+        items = [entry("empty"), entry("wrong"), entry("missing"), entry("partial", "套装")]
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
+            db = Path(folder, "test.sqlite3")
+            results = collect_prices.collect(items, adapter, db)
+            self.assertEqual([r["ok"] for r in results], [False] * 4)
+            self.assertFalse(db.exists())
+
+    def test_total_failure_returns_error_without_archive(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
+            with patch.object(collect_prices, "load_adapter", return_value=FakeAdapter()):
+                code = collect_prices.main(["--archive-dir", "history"])
+            self.assertNotEqual(code, 0)
+            self.assertFalse(Path("history").exists())
+
+    def test_strict_mode_keeps_successes_without_claiming_conditions(self):
+        item = {**product("a"), "promotions": ["满100减30"], "url": "excluded"}
+        adapter = FakeAdapter({"a": [item]}, errors={"b": "接口超时"})
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a"), entry("b")]), encoding="utf-8")
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history", "--strict"])
+            self.assertNotEqual(code, 0)
+            archive, = Path("history").glob("*.json")
+            quote, = json.loads(archive.read_text(encoding="utf-8"))
+            self.assertEqual(quote["item_id"], "a")
+            self.assertEqual(quote["promotions"], ["满100减30"])
+            self.assertEqual(quote["eligibility"], "")
+            self.assertNotIn("url", quote)
+            results = collect_prices.collect([entry("a")], adapter, "price_history.sqlite3")
+            self.assertEqual(results[0]["history"], 0)
+            self.assertTrue(results[0]["ok"])
+
+    def test_fresh_runner_restores_history_and_keeps_conditions_separate(self):
+        now = datetime.now(CHINA_TIME)
+        conditions = dict(specification="500ml", eligibility="普通会员")
+        previous = [
+            make_observation(product("a"), observed_at=now - timedelta(days=2), **conditions),
+            make_observation(product("a"), observed_at=now - timedelta(days=1), **conditions),
+            make_observation(product("a"), observed_at=now - timedelta(days=3)),
+        ]
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            archive_observations("history", previous)
+            Path("watchlist.json").write_text(json.dumps([entry("a", **conditions)]), encoding="utf-8")
+            adapter = FakeAdapter({"a": [product("a", coupon_price=80)]})
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history", "--strict"])
+            self.assertEqual(code, 0)
+            self.assertEqual(len(list(Path("history").glob("*.json"))), 2)
+            for database in ["price_history.sqlite3", "fresh.sqlite3"]:
+                restore_recent("history", database)
+                with closing(sqlite3.connect(database)) as conn:
+                    rows = conn.execute(
+                        "SELECT checkout_price FROM price_observations WHERE price_context != '' ORDER BY day"
+                    ).fetchall()
+                self.assertEqual(rows, [(70,), (70,), (80,)])
+
     def test_collect_writes_one_record_per_product(self):
         watchlist = [entry("a"), entry("b"), entry("c")]
         adapter = FakeAdapter({"a": [product("a")], "b": [product("b")], "c": [product("c")]})

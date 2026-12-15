@@ -76,7 +76,7 @@ python main.py
    - 京东联盟：`JD_APP_KEY`、`JD_APP_SECRET`（可选：`JD_UNION_ID`、`JD_SITE_ID`、`JD_POSITION_ID`）
 3. 点击 **Deploy**，部署完成后即可通过分配的 HTTPS 域名直接访问真实网页（手机、电脑通用）
 
-> **持久化边界**：Vercel Serverless 为无状态只读文件系统，实时搜索 / 单品详情 / 京粉精选直接可用；`watchlist.json` 与 `price_history.sqlite3` 每日采集目前仍在本地 `python web.py` 或 `collect_prices.py` 中运行。
+> Vercel 提供实时查询。GitHub Actions 负责每日采集，本地运行 `python web.py` 可管理本机清单和手动采集。
 
 ## 配置联盟 API
 
@@ -226,6 +226,16 @@ python -m unittest discover -s tests
 
 `collect_prices.py` 读取 `watchlist.json` 清单，逐个调用淘宝联盟单品接口，把当日到手价写入本地 `price_history.sqlite3`，用于积累可比历史价（至少 3 天）。
 
+### GitHub Actions 归档
+
+主分支的「定时采集价格」计划在北京时间每天 10:00 运行，也可手动触发。向主分支推送清单更新后会采集一次。需要配置仓库 Actions Secrets 中的 `TBK_APP_KEY`、`TBK_APP_SECRET`、`TBK_ADZONE_ID`，并允许工作流写入仓库。
+
+初始清单共 28 件，包含原有 4 件商品和从 2026-11-18 的课堂快照提取的蓝牙耳机、保温杯、电动牙刷各 8 件。快照只提供商品 ID 和名称，价格与促销均在每次采集时重新查询。下架商品或失效 ID 会列为失败。
+
+每次运行先从 `history/` 恢复近 30 天的报价，再将本次成功记录单独归档为北京时间命名的 JSON。仓库保留每个批次，SQLite 对同一商品和条件每天取最新报价。归档包含商品 ID、实际标题、平台、时间、标价、到手价、价格来源、促销、规格和优惠资格。清单和归档随仓库公开，只填写商品条件，避免写入个人信息。
+
+工作流开启严格模式，部分失败也会标红，同时提交本次成功报价。提交遇到权限问题时可在该次运行的 Artifacts 下载报价备份。旧版工作流已丢失的历史报价无法从日志恢复。
+
 ### 填写 watchlist.json
 
 清单里每个商品的 `specification`（型号/规格/套餐）和 `eligibility`（优惠资格/适用条件）**必须人工核对后填写，不能凭空编**。两个字段都留空时，当日记录仍会保存，但不会进入可比序列：
@@ -242,18 +252,19 @@ python -m unittest discover -s tests
 {"item_id": "商品ID", "name": "商品名", "specification": "型号A 黑色 单机", "eligibility": "普通用户 满299减50"}
 ```
 
-`specification` 与 `eligibility` 必须**同时填写或同时留空**，只填一个会被当作失败。两个都填的商品，其记录进入可比序列，连续记录 3 天后，`main.py --item ... --track-price --price-spec ... --price-eligibility ...` 才会启用历史价信号。
+`specification` 与 `eligibility` 必须**同时填写或同时留空**。在本地「采集清单」点「核对」，对照商品页和结算页填写两项后保存。将清单提交到主分支后，后续定时采集才会使用这些条件。过去待核对的记录只供查看。相同规格、优惠资格、价格来源和促销明细在近 30 天内至少记录 3 天后，`main.py --item ... --track-price --price-spec ... --price-eligibility ...` 才会启用历史价信号。
 
 ### 用法
 
 ```bash
 python collect_prices.py --dry-run         # 只打印清单与核对状态，不联网、不写库
 python collect_prices.py                   # 采集清单内全部商品并记录价格
+python collect_prices.py --archive-dir history --strict  # 恢复归档、采集并保存成功报价
 python collect_prices.py --db 路径         # 指定数据库文件（测试用）
 python collect_prices.py --watchlist 路径  # 指定清单文件
 ```
 
-采集过程不会覆盖当前目录的 `report.html`。单个商品查询失败会打印原因并继续采集其余商品，结束时汇总成功/失败数。
+单个商品查询失败会打印原因并继续采集其余商品，结束时汇总成功和失败数。清单为空或整批失败时返回非零退出码。默认模式允许部分成功，`--strict` 要求全部成功。
 
 ### 用 Windows 任务计划程序每天 10:00 自动运行
 

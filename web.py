@@ -27,12 +27,14 @@ from adapter import TbkAdapter
 from collect_prices import collect as collect_watchlist_prices, load_watchlist
 from engine import analyze_search_results, jd_elite_decision, taobao_price_decision
 from jd_adapter import JdAdapter
+from price_history import write_json_atomic
 
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 1024 * 1024
 BASE_DIR = Path(__file__).resolve().parent
 WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 PRICE_DB_PATH = BASE_DIR / "price_history.sqlite3"
+WATCHLIST_LOCK = threading.Lock()
 
 
 def taobao_item_id(text):
@@ -51,11 +53,7 @@ def taobao_item_id(text):
 
 
 def _save_watchlist(entries, path=None):
-    target = Path(path or WATCHLIST_PATH)
-    target.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    write_json_atomic(Path(path or WATCHLIST_PATH), entries)
 
 
 def _read_watchlist(path=None):
@@ -143,8 +141,7 @@ def api_watchlist(query=None):
     return {"ok": True, "data": {"items": entries}}
 
 
-def api_watchlist_add(payload):
-    """向 watchlist.json 新增商品（specification 与 eligibility 须同填或同空）。"""
+def _write_watchlist_entry(payload, *, update):
     if not isinstance(payload, dict):
         return {"ok": False, "error": "请求格式错误"}
     raw_id = str(payload.get("item_id") or "").strip()
@@ -157,17 +154,33 @@ def api_watchlist_add(payload):
     if bool(specification) != bool(eligibility):
         return {"ok": False, "error": "规格与优惠条件必须同时填写或同时留空"}
 
-    entries = _read_watchlist()
-    if any(entry["item_id"] == item_id for entry in entries):
-        return {"ok": False, "error": f"商品 {item_id} 已在采集清单中"}
-    entries.append({
+    entry = {
         "item_id": item_id,
         "name": name,
         "specification": specification,
         "eligibility": eligibility,
-    })
-    _save_watchlist(entries)
+    }
+    with WATCHLIST_LOCK:
+        entries = _read_watchlist()
+        index = next((i for i, row in enumerate(entries) if row["item_id"] == item_id), None)
+        if update:
+            if index is None:
+                return {"ok": False, "error": "商品已被移除，请刷新清单"}
+            entries[index] = entry
+        else:
+            if index is not None:
+                return {"ok": False, "error": f"商品 {item_id} 已在采集清单中"}
+            entries.append(entry)
+        _save_watchlist(entries)
     return {"ok": True, "data": {"items": entries}}
+
+
+def api_watchlist_add(payload):
+    return _write_watchlist_entry(payload, update=False)
+
+
+def api_watchlist_update(payload):
+    return _write_watchlist_entry(payload, update=True)
 
 
 def api_watchlist_delete(payload):
@@ -177,11 +190,12 @@ def api_watchlist_delete(payload):
     item_id = str(payload.get("item_id") or "").strip()
     if not item_id:
         return {"ok": False, "error": "缺少要删除的商品 ID"}
-    entries = _read_watchlist()
-    remaining = [entry for entry in entries if entry["item_id"] != item_id]
-    if len(remaining) == len(entries):
-        return {"ok": False, "error": f"清单中未找到商品 {item_id}"}
-    _save_watchlist(remaining)
+    with WATCHLIST_LOCK:
+        entries = _read_watchlist()
+        remaining = [entry for entry in entries if entry["item_id"] != item_id]
+        if len(remaining) == len(entries):
+            return {"ok": False, "error": f"清单中未找到商品 {item_id}"}
+        _save_watchlist(remaining)
     return {"ok": True, "data": {"items": remaining}}
 
 
@@ -197,7 +211,8 @@ def api_watchlist_collect(payload=None):
     succeeded = sum(1 for item in results if item["ok"])
     failed = len(results) - succeeded
     return {
-        "ok": True,
+        "ok": succeeded > 0,
+        "error": "" if succeeded else "全部商品采集失败，请查看各商品的失败原因",
         "data": {
             "total": len(results),
             "succeeded": succeeded,
@@ -274,6 +289,7 @@ GET_ROUTES = {
 
 POST_ROUTES = {
     "/api/watchlist/add": api_watchlist_add,
+    "/api/watchlist/update": api_watchlist_update,
     "/api/watchlist/delete": api_watchlist_delete,
     "/api/watchlist/collect": api_watchlist_collect,
 }

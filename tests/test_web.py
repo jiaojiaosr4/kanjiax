@@ -92,6 +92,28 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(res["data"]["failed"], 0)
             self.assertTrue(db_path.is_file())
 
+    def test_watchlist_review_and_failed_collection(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(web, "WATCHLIST_PATH", Path(folder, "watchlist.json")), \
+                patch.object(web, "PRICE_DB_PATH", Path(folder, "prices.sqlite3")), \
+                patch.object(TbkAdapter, "load", return_value=FakeTbk()):
+            item = {"item_id": "12345", "name": "测试耳机"}
+            web.api_watchlist_add(item)
+            pending = web.api_watchlist_collect()["data"]["results"][0]
+            self.assertEqual(pending["history"], 0)
+            self.assertEqual(pending["observation"]["promotions"], ["满100减20"])
+            item["specification"] = "黑色"
+            self.assertFalse(web.api_watchlist_update(item)["ok"])
+            item["eligibility"] = "普通会员"
+            updated = web.api_watchlist_update(item)
+            self.assertEqual(updated["data"]["items"], [item])
+            self.assertEqual(web.api_watchlist_collect()["data"]["results"][0]["history"], 1)
+            with patch.object(FakeTbk, "item_info", return_value=[]):
+                failed = web.api_watchlist_collect()
+            self.assertFalse(failed["ok"])
+            self.assertEqual(failed["data"]["failed"], 1)
+            self.assertEqual(failed["data"]["succeeded"], 0)
+
     def test_api_jd_uses_shared_decision(self):
         adapter = JdAdapter("k", "s")
         sample = [{
