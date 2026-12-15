@@ -8,6 +8,9 @@ on:
     branches: [main]
     paths:
       - watchlist.json
+      - collect_prices.py
+      - price_history.py
+      - adapter.py
 
 permissions:
   contents: write
@@ -45,7 +48,7 @@ jobs:
 
       # 部分商品失败时保留其余报价，采集步骤仍显示失败。
       - name: 提交本次成功报价
-        if: ${{ !cancelled() && steps.collect.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.collect.outcome != 'skipped' && hashFiles('history/*.json') != '' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

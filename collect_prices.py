@@ -95,6 +95,22 @@ def load_adapter():
     return TbkAdapter.load()
 
 
+def suggest_replacements(results, adapter):
+    """仅为无结果的清单项列出候选，保留原失败状态和商品历史。"""
+    for result in results:
+        if result["ok"] or "50001 无结果" not in result["error"]:
+            continue
+        keyword = result["name"].split()[0]
+        try:
+            candidates = adapter.search(keyword, page_size=5)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"查询替换候选失败：{error}")
+            continue
+        for product in candidates:
+            if product.get("id") and product.get("coupon_price"):
+                print(f"待核对候选（{keyword}）：{product['name']}（{product['id']}）")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="砍价侠 - 每日价格采集")
     parser.add_argument("--dry-run", action="store_true", help="只打印清单与核对状态，不联网、不写库")
@@ -136,6 +152,8 @@ def main(argv=None):
         path = archive_observations(args.archive_dir, observations)
         print(f"已归档 {succeeded} 件至 {path}")
     print(f"采集完成：成功 {succeeded} 件，失败 {failed} 件")
+    if args.archive_dir and failed:
+        suggest_replacements(results, adapter)
     if not succeeded or (args.strict and failed):
         return 1
     return 0

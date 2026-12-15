@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import collect_prices
+from adapter import TbkAdapter
 from price_history import CHINA_TIME, archive_observations, make_observation, record_price, restore_recent
 
 
@@ -57,6 +58,21 @@ class FakeAdapter:
 
 
 class CollectTests(unittest.TestCase):
+    def test_single_dynamic_taobao_id_stays_stable_when_reencoded(self):
+        requested = "xWbeg99sktqad9x5yOiQbxsAt9-djGP3KNH0Pkr4wRvHW3"
+        item = {"item_id": "response-id", "item_basic_info": {"title": "洗衣皂"},
+                "price_promotion_info": {"final_promotion_price": "6.88"}}
+        items = [item]
+        response = {"tbk_item_info_upgrade_get_response": {"results": {"tbk_item_detail": items}}}
+        adapter = TbkAdapter("test", "test", "1")
+        with patch.object(adapter, "_call", return_value=response):
+            quote = make_observation(adapter.item_info(requested)[0])
+            self.assertEqual(quote["item_id"], requested)
+            self.assertEqual(quote["response_id"], "response-id")
+            self.assertEqual(adapter.item_info("12345")[0]["id"], "response-id")
+            items.append({**item, "item_id": "another"})
+            self.assertEqual([p["id"] for p in adapter.item_info(requested)], ["response-id", "another"])
+
     def test_invalid_quotes_never_count_as_writes(self):
         adapter = FakeAdapter({
             "empty": [product("empty", coupon_price=None)],

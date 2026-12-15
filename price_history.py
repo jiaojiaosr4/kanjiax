@@ -60,6 +60,7 @@ def make_observation(product, *, specification="", eligibility="", observed_at=N
     return {
         "platform": product["platform"],
         "item_id": item_id,
+        "response_id": product.get("response_id", item_id),
         "title": product.get("name", ""),
         "observed_at": now.isoformat(),
         "listed_price": read_price(product.get("price")),

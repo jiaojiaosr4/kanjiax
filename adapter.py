@@ -12,6 +12,7 @@ import urllib.request
 import urllib.parse
 import json
 import os
+import re
 from functools import partial
 from pathlib import Path
 
@@ -249,7 +250,16 @@ class TbkAdapter:
         items = _taobao_records(
             data, "tbk_item_info_upgrade_get_response", "results", "tbk_item_detail"
         )
-        return collect_products(items, partial(_taobao_product, detail=True), "淘宝联盟")
+        products = collect_products(items, partial(_taobao_product, detail=True), "淘宝联盟")
+        # 单品接口可能重新编码动态 ID。只在明确的一对一响应中沿用请求 ID，
+        # 让清单和单品报告按同一个键查历史，同时保留接口原始 ID 供核对。
+        requested = str(item_id).strip()
+        if (len(products) == 1 and not products.skipped and products[0]["id"]
+                and re.fullmatch(r"[A-Za-z0-9_]{20,}-[A-Za-z0-9_-]{12,}", requested)
+                and products[0]["id"] != requested):
+            products[0]["response_id"] = products[0]["id"]
+            products[0]["id"] = requested
+        return products
 
 
 # ============================================================
