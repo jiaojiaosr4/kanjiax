@@ -67,6 +67,23 @@ def taobao_price_decision(product, comparable_history=()):
     return {"action": action, "label": label, "reason": reason}
 
 
+def apply_reference_history(decision, history, current_price):
+    """把归档的参考价并入单品建议；不足 3 天或缺少当前价时保持原建议。"""
+    current = read_price(current_price)
+    if len(history) < 3 or current is None:
+        return decision
+    stats = analyze_price_history(history, current)
+    note = (f"参考记录 {len(history)} 天：最低 ¥{stats['min']:g}，最高 ¥{stats['max']:g}"
+            "（同一商品链接，未核对规格和优惠资格）。")
+    result = dict(decision)
+    if stats["position"] == "高位":
+        result.update(action="等", label="高于近期记录价")
+        result["reason"] = f"当前到手价比记录最低价高 {stats['distance_to_low_pct']:g}%，可继续观察。{note}"
+    else:
+        result["reason"] = f"{decision['reason']}{note}"
+    return result
+
+
 def compare_prices(prices):
     """比价：跨平台价格对比，返回最便宜平台与价差。"""
     # 用券后价作为真实到手价

@@ -163,3 +163,22 @@ def restore_recent(directory, database):
                 observations = json.loads(path.read_text(encoding="utf-8"))
                 for observation in observations:
                     _upsert(connection, observation)
+
+
+def reference_history(directory, item_id, *, today=None):
+    """从归档读取同一商品 ID 近 30 天的每日报价。未核对规格和优惠资格，只作参考。"""
+    today = today or datetime.now(CHINA_TIME).date()
+    start = today - timedelta(days=29)
+    latest = {}
+    for path in Path(directory).glob("*.json"):
+        try:
+            for row in json.loads(path.read_text(encoding="utf-8")):
+                observed = datetime.fromisoformat(row["observed_at"]).astimezone(CHINA_TIME)
+                price = read_price(row["checkout_price"])
+                day = observed.date()
+                if (row["item_id"] == item_id and price and start <= day <= today
+                        and (day not in latest or observed > latest[day][0])):
+                    latest[day] = (observed, price)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # 单个损坏的归档不影响查询
+    return [{"date": day.isoformat(), "price": latest[day][1]} for day in sorted(latest)]

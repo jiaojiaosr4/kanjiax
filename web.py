@@ -25,15 +25,17 @@ from urllib.parse import parse_qs, urlsplit, urlparse
 
 from adapter import TbkAdapter
 from collect_prices import collect as collect_watchlist_prices, load_watchlist
-from engine import analyze_search_results, jd_elite_decision, taobao_price_decision
+from engine import (analyze_search_results, apply_reference_history, jd_elite_decision,
+                    taobao_price_decision)
 from jd_adapter import JdAdapter
-from price_history import write_json_atomic
+from price_history import reference_history, write_json_atomic
 
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 1024 * 1024
 BASE_DIR = Path(__file__).resolve().parent
 WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 PRICE_DB_PATH = BASE_DIR / "price_history.sqlite3"
+HISTORY_DIR = BASE_DIR / "history"
 WATCHLIST_LOCK = threading.Lock()
 
 
@@ -101,8 +103,11 @@ def api_item(query):
     if not products:
         return {"ok": False, "error": "淘宝联盟未返回此商品的推广数据"}
     product = products[0]
-    decision = taobao_price_decision(product)
-    return {"ok": True, "data": {"product": product, "decision": decision}}
+    history = reference_history(HISTORY_DIR, item_id)
+    decision = apply_reference_history(
+        taobao_price_decision(product), history, product.get("coupon_price"))
+    return {"ok": True, "data": {"product": product, "decision": decision,
+                                 "reference_history": history}}
 
 
 def api_jd(query):
