@@ -15,6 +15,7 @@
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlparse
 
-from adapter import TbkAdapter
+from adapter import TbkAdapter, TbkNoResults
 from collect_prices import collect as collect_watchlist_prices, load_watchlist
 from engine import (analyze_search_results, apply_reference_history, jd_elite_decision,
                     taobao_price_decision)
@@ -54,6 +55,18 @@ def taobao_item_id(text):
     raise ValueError("请输入淘宝商品 ID 或带 id 参数的淘宝、天猫商品链接")
 
 
+def _looks_like_item_id(text):
+    """判断输入是否像商品 ID（纯数字或联盟动态长 ID），关键词或其它文本返回 False。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if re.fullmatch(r"\d{6,}", raw):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9_]{20,}-[A-Za-z0-9_-]{12,}", raw):
+        return True
+    return False
+
+
 def _save_watchlist(entries, path=None):
     write_json_atomic(Path(path or WATCHLIST_PATH), entries)
 
@@ -82,10 +95,13 @@ def api_tbk(query):
     adapter = TbkAdapter.load()
     if not adapter.configured():
         return {"ok": False, "error": "淘宝联盟凭证未配置，请填写 config.json 的 tbk 段"}
-    products = adapter.search(keyword, page_size=20)
+    try:
+        products = adapter.search(keyword, page_size=20)
+    except TbkNoResults:
+        return {"ok": False, "error": "没有找到相关商品，换个关键词试试"}
     if not products:
         return {"ok": False, "error": "淘宝联盟未返回匹配商品"}
-    result = analyze_search_results(keyword, products)
+    result = analyze_search_results(keyword, products, filter_relevance=True)
     result["skipped"] = getattr(products, "skipped", 0)
     return {"ok": True, "data": result}
 
@@ -94,12 +110,20 @@ def api_item(query):
     """淘宝单品详情 → 买 / 等 / 换 决策。"""
     raw_id = (query.get("id", [""])[0]).strip()
     if not raw_id:
-        return {"ok": False, "error": "请输入淘宝商品 ID 或链接"}
+        return {"ok": False, "error": "请输入淘宝商品 ID 或淘宝/天猫商品链接"}
+    try:
+        item_id = taobao_item_id(raw_id)
+    except ValueError:
+        return {"ok": False, "error": "请输入淘宝商品 ID 或带 id 参数的淘宝/天猫商品链接"}
+    if not raw_id.lower().startswith(("http://", "https://")) and not _looks_like_item_id(item_id):
+        return {"ok": False, "error": f"「{raw_id}」看起来是关键词，不是商品 ID 或链接。单品查询请输入淘宝商品 ID 或淘宝/天猫链接，搜索关键词请用「淘宝搜索」"}
     adapter = TbkAdapter.load()
     if not adapter.configured():
         return {"ok": False, "error": "淘宝联盟凭证未配置，请填写 config.json 的 tbk 段"}
-    item_id = taobao_item_id(raw_id)
-    products = adapter.item_info(item_id)
+    try:
+        products = adapter.item_info(item_id)
+    except TbkNoResults:
+        return {"ok": False, "error": "没有找到这个商品，请确认商品 ID 或链接正确，且该商品参与了淘宝客推广"}
     if not products:
         return {"ok": False, "error": "淘宝联盟未返回此商品的推广数据"}
     product = products[0]

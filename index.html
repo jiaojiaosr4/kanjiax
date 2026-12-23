@@ -59,7 +59,7 @@ let demoFilter='all', period=30;
 const platformLabel=p=>p==='jd'?'京东':'淘宝';
 const platformKey=p=>p==='jd'?'jd':'tb';
 let apiStatus={checked:false,available:false,tbk:false,jd:false};
-let state={view:'home',platform:'tb',query:'',elite:1,items:[],total:0,unranked:0,skipped:0,decision:null,evidence:[],item:null,itemDecision:null,referenceHistory:[],itemFallback:'',retryItemId:'',pendingItemIdx:null,demoIndex:0,resultsScroll:0};
+let state={view:'home',platform:'tb',query:'',elite:1,items:[],total:0,unranked:0,skipped:0,filtered:0,decision:null,evidence:[],item:null,itemDecision:null,referenceHistory:[],itemFallback:'',retryItemId:'',pendingItemIdx:null,demoIndex:0,resultsScroll:0};
 function realAvailable(p){return apiStatus.available&&(p==='jd'?apiStatus.jd:apiStatus.tbk)}
 function liveBadgeHTML(){
  if(!apiStatus.checked)return '<span class="sample">检测中</span>';
@@ -106,7 +106,9 @@ function renderLiveResults(){const st=state,pf=st.platform==='jd'?'京东':'淘�
  const eliteTabs=st.platform==='jd'?'<div class="filteritems" aria-label="京东频道">'+[[1,'1 · 好券'],[2,'2 · 京粉精选'],[3,'3 · 更多']].map(([id,lbl])=>'<button data-elite="'+id+'" aria-pressed="'+(st.elite===id)+'">'+lbl+'</button>').join('')+'</div>':'';
  const jdCard=st.platform==='jd'&&st.decision?'<section class="panel box" style="margin-bottom:14px"><div class="phead"><h2>频道首选建议：'+esc(st.decision.action)+'</h2><span class="source">京东联盟官方 API</span></div><p class="reason" style="margin-top:8px">'+esc(st.decision.reason)+'</p>'+(st.evidence.length?'<ul style="margin:10px 0 0 18px;font-size:13px;line-height:1.7;color:#3d4c41">'+st.evidence.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'')+'</section>':'';
  const note=st.platform==='jd'?'京东联盟官方 API · 共返回 '+st.total+' 件':'淘宝联盟官方 API · 共返回 '+st.total+' 件 · 点击商品查看单品决策与历史采集记录';
- return '<div class="pagehead"><div class="eyebrow">LIVE RESULTS</div><h1>'+(st.platform==='jd'?'京东京粉精选 · 频道 '+st.elite:'「'+esc(st.query)+'」的真实搜索结果')+'</h1><p class="intro">'+note+(st.unranked?' · '+st.unranked+' 件缺价未排名':'')+(st.skipped?' · 已跳过 '+st.skipped+' 条无效记录':'')+'</p></div><form id="searchform" class="panel compact-search"><div class="inputrow">'+tabs(st.platform)+inputHTML(st.query)+'</div><div id="hint" hidden></div></form>'+jdCard+'<div class="filterbar">'+eliteTabs+'<span class="sort">'+icon('sort',true)+'按划算分降序</span></div><div class="results">'+(st.items.length?st.items.map((r,idx)=>liveRowHTML(r,idx)).join(''):'<div class="panel filterempty"><h3>未返回可排名的商品</h3><button class="ghost" data-do="home">返回搜索</button></div>')+'</div>'}
+ const filteredNote=st.filtered?' · 已过滤 '+st.filtered+' 件配件或无关结果':'';
+ const emptyHtml=st.filtered?'<div class="panel filterempty"><h3>没有找到「'+esc(st.query)+'」本体商品</h3><p class="muted">可能只有配件或周边，换个更具体的词试试。</p><button class="ghost" data-do="home">返回搜索</button></div>':'<div class="panel filterempty"><h3>未返回可排名的商品</h3><button class="ghost" data-do="home">返回搜索</button></div>';
+ return '<div class="pagehead"><div class="eyebrow">LIVE RESULTS</div><h1>'+(st.platform==='jd'?'京东京粉精选 · 频道 '+st.elite:'「'+esc(st.query)+'」的真实搜索结果')+'</h1><p class="intro">'+note+filteredNote+(st.unranked?' · '+st.unranked+' 件缺价未排名':'')+(st.skipped?' · 已跳过 '+st.skipped+' 条无效记录':'')+'</p></div><form id="searchform" class="panel compact-search"><div class="inputrow">'+tabs(st.platform)+inputHTML(st.query)+'</div><div id="hint" hidden></div></form>'+jdCard+'<div class="filterbar">'+eliteTabs+'<span class="sort">'+icon('sort',true)+'按划算分降序</span></div><div class="results">'+(st.items.length?st.items.map((r,idx)=>liveRowHTML(r,idx)).join(''):emptyHtml)+'</div>'}
 function renderReferenceHistory(hist){const intro='<div class="phead"><h2>历史到手价</h2><span class="micro">每日采集归档</span></div>';
  if(!hist||!hist.length){return '<section class="panel box">'+intro+'<p class="evrow">暂无该商品的历史采集记录（每日采集仅覆盖采集清单内的淘宝商品）。</p></section>'}
  const prices=hist.map(h=>Number(h.price)).filter(Number.isFinite);const min=Math.min(...prices),max=Math.max(...prices);const count=hist.length;
@@ -148,7 +150,7 @@ async function runRealQuery(q,p,eliteOverride){const pf=platformKey(p);state.pla
   const res=await fetch(url,{cache:'no-store'});const json=await res.json();
   if(!json.ok)throw new Error(json.error||'查询失败');
   if(pf==='tb'&&isTaobaoItemInput(q)){state.view='detail';state.item=json.data.product;state.itemDecision=json.data.decision;state.referenceHistory=json.data.reference_history||[];state.itemFallback='';state.retryItemId='';state.evidence=[];render();window.scrollTo(0,0)}
-  else{const d=json.data;state.view='results';state.items=d.ranked||[];state.total=d.total||0;state.unranked=d.unranked||0;state.skipped=d.skipped||0;state.decision=d.decision||null;state.evidence=d.evidence||[];render();window.scrollTo(0,0)}
+  else{const d=json.data;state.view='results';state.items=d.ranked||[];state.total=d.total||0;state.unranked=d.unranked||0;state.skipped=d.skipped||0;state.filtered=d.filtered||0;state.decision=d.decision||null;state.evidence=d.evidence||[];render();window.scrollTo(0,0)}
  }catch(err){state.view='error';state.error=err.message||String(err);render();window.scrollTo(0,0)}}
 async function openItem(idx){const r=state.items[idx];if(!r)return;state.pendingItemIdx=idx;state.pendingItem=r;
  if(r.platform==='京东'){state.view='detail';state.item={...(r.product||{}),price:r.price,coupon_price:r.coupon_price,volume:r.volume,commission_rate:r.commission_rate,url:r.url,platform:r.platform,id:r.id,name:r.name};state.referenceHistory=[];state.itemFallback='';state.retryItemId='';

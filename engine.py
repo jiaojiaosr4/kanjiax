@@ -282,15 +282,73 @@ def analyze_product(product):
 # 搜索结果分析（联盟 API 模式）
 # 对关键词搜索返回的多个真实商品做排序与推荐
 # ============================================================
-def analyze_search_results(keyword, products):
+
+# 配件/周边过滤词，按族分组：关键词里只要出现族内任一词，就认为用户想搜这一类配件，
+# 不按该族误杀。搜「手机」时过滤掉膜/壳/充电宝/眼贴等，搜「手机壳」「钢化膜」「降噪耳机」
+# 时词在关键词里，不会被误杀。
+ACCESSORY_FAMILIES = (
+    ("保护套", "保护壳", "手机壳", "手机套", "壳"),
+    ("贴膜", "钢化膜", "手机膜", "保护膜"),
+    ("眼贴", "膏药贴"),
+    ("支架",),
+    ("挂绳",),
+    ("数据线", "充电线"),
+    ("充电器",),
+    ("充电宝", "移动电源"),
+    ("耳机",),
+    ("指环",),
+    ("防尘塞",),
+    ("自拍杆",),
+    ("转接头",),
+    ("内存卡",),
+)
+
+
+def _keyword_relevant(keyword, title, category, brand):
+    """判断商品是否与关键词相关：每个词都出现，且未命中无关配件词。"""
+    keyword = (keyword or "").lower()
+    haystack = " ".join((title, category, brand)).lower()
+    if any(term and term not in haystack for term in keyword.split()):
+        return False
+    for family in ACCESSORY_FAMILIES:
+        if any(word in keyword for word in family):
+            continue
+        if any(word in haystack for word in family):
+            return False
+    return True
+
+
+def filter_relevant_products(keyword, products):
+    """按关键词相关性过滤配件/周边等无关商品，返回 (保留列表, 过滤件数)。"""
+    kept = []
+    filtered = 0
+    for product in products:
+        title = str(product.get("name") or "")
+        category = str(product.get("category") or "")
+        brand = str(product.get("brand") or "")
+        if _keyword_relevant(keyword, title, category, brand):
+            kept.append(product)
+        else:
+            filtered += 1
+    return kept, filtered
+
+
+def analyze_search_results(keyword, products, *, filter_relevance=False):
     """对联盟搜索返回的真实商品列表做划算度排序与推荐。
 
     联盟 API 不提供评论与历史价格，故此模式下决策基于：
       - 券后折扣力度（coupon_price vs price）
       - 销量（淘宝日销或京东近 30 天订单）
     评论去水与历史价高位判断需接入补充数据源（路线图）。
+
+    filter_relevance=True 时，先按关键词相关性过滤掉配件/周边等无关商品，
+    结果里增加 filtered 计数（被过滤件数）；京东京粉精选按频道返回，不传该开关。
     """
     products = products or []
+    total_returned = len(products)
+    filtered = 0
+    if filter_relevance:
+        products, filtered = filter_relevant_products(keyword, products)
     ranked = []
     unranked = 0
     for p in products:
@@ -342,7 +400,8 @@ def analyze_search_results(keyword, products):
 
     return {
         "keyword": keyword,
-        "total": len(products),
+        "total": total_returned,
+        "filtered": filtered,
         "unranked": unranked,
         "ranked": ranked,
         "top_pick": top,

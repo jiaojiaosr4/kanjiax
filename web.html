@@ -146,8 +146,9 @@
     <button class="go" id="tbk-go">搜索</button>
   </div>
   <div class="controls hidden" id="ctl-item">
-    <input id="item-id" placeholder="输入淘宝商品 ID 或商品链接" />
+    <input id="item-id" placeholder="请输入淘宝商品 ID 或淘宝/天猫商品链接" />
     <button class="go" id="item-go">查询</button>
+    <div style="flex-basis:100%;font-size:12px;color:var(--muted);line-height:1.6">单品查询必须输入淘宝商品 ID 或淘宝/天猫商品链接；搜索关键词请用「淘宝搜索」。</div>
   </div>
   <div class="controls hidden" id="ctl-jd">
     <span class="muted" style="font-size:13px">频道：</span>
@@ -218,19 +219,39 @@
     } catch (e) { /* 忽略 */ }
   }
 
-  // Tab 切换
+  // Tab 切换：同步高亮与各输入区显示
+  function setMode(newMode) {
+    mode = newMode;
+    document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+    $("#ctl-tbk").classList.toggle("hidden", mode !== "tbk");
+    $("#ctl-item").classList.toggle("hidden", mode !== "item");
+    $("#ctl-jd").classList.toggle("hidden", mode !== "jd");
+    $("#ctl-watchlist").classList.toggle("hidden", mode !== "watchlist");
+  }
   document.querySelectorAll(".tabs button").forEach(btn => {
     btn.addEventListener("click", () => {
-      mode = btn.dataset.mode;
-      document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b === btn));
-      $("#ctl-tbk").classList.toggle("hidden", mode !== "tbk");
-      $("#ctl-item").classList.toggle("hidden", mode !== "item");
-      $("#ctl-jd").classList.toggle("hidden", mode !== "jd");
-      $("#ctl-watchlist").classList.toggle("hidden", mode !== "watchlist");
+      setMode(btn.dataset.mode);
       $("#result").innerHTML = "";
       if (mode === "watchlist") loadWatchlist();
     });
   });
+
+  // 是否像商品 ID 或淘宝/天猫链接；否则视为关键词
+  function isItemInput(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    try {
+      const u = new URL(s);
+      if (/(^|\.)(taobao|tmall)\.(com|hk)$/i.test(u.hostname) && u.searchParams.get("id")) return true;
+    } catch (e) { /* 不是合法 URL，继续按文本判断 */ }
+    if (/^\d{6,}$/.test(s)) return true;
+    if (/^[A-Za-z0-9_]{20,}-[A-Za-z0-9_-]{12,}$/.test(s)) return true;
+    return false;
+  }
+
+  function keywordNotice(kw) {
+    return '<div style="background:#FDF6EC;border:1px solid #F0D9B5;color:#7a5a20;padding:12px 16px;border-radius:10px;font-size:14px;line-height:1.6;margin-bottom:16px">『' + esc(kw) + '』是关键词，淘宝单品只能按商品 ID 或链接查询，已为你改用关键词搜索。</div>';
+  }
 
   // 京东频道选择
   document.querySelectorAll(".ch").forEach(b => {
@@ -263,21 +284,30 @@
         '<td class="price">' + r.worth_score + "</td>" +
         "</tr>";
     }).join("");
+    const filteredNote = result.filtered > 0 ? " · 已过滤 " + result.filtered + " 件配件或无关结果" : "";
     return '<div class="card">' +
       '<div style="font-size:15px;font-weight:600;margin-bottom:12px">' + esc(result.keyword) +
-      " · 共 " + result.total + " 件 · " + result.unranked + " 件价格不完整未计入排名</div>" +
+      " · 共 " + result.total + " 件" + filteredNote + " · " + result.unranked + " 件价格不完整未计入排名</div>" +
       '<table><thead><tr>' + head + "</tr></thead><tbody>" + rows + "</tbody></table>" +
       '<div class="section-tip">划算分 = 券后折扣 × 60% + 销量归一化得分 × 40%</div>' +
       "</div>";
   }
 
-  function renderTbk(data) {
-    let html = "";
+  function renderTbk(data, notice) {
+    let html = notice || "";
     if (data.recommendation) {
       html += '<div class="top-bar"><div class="label">最划算推荐 · 划算分 ' + data.recommendation.worth_score + "</div>" +
         '<div class="name">' + esc(data.recommendation.headline) + "</div></div>";
     }
-    html += renderRankTable(data, false);
+    if (!data.ranked || data.ranked.length === 0) {
+      if (data.filtered > 0) {
+        html += '<div class="card muted">没有找到「' + esc(data.keyword) + '」本体商品，可能只有配件或周边，换个更具体的词试试（已过滤 ' + data.filtered + ' 件配件或无关结果）。</div>';
+      } else {
+        html += '<div class="card muted">没有找到匹配商品，换个关键词试试。</div>';
+      }
+    } else {
+      html += renderRankTable(data, false);
+    }
     $("#result").innerHTML = html;
   }
 
@@ -370,7 +400,15 @@
 
   bindGo($("#item-go"), async () => {
     const id = $("#item-id").value.trim();
-    if (!id) { showError("请输入淘宝商品 ID 或链接"); return { ok: false }; }
+    if (!id) { showError("请输入淘宝商品 ID 或淘宝/天猫商品链接"); return { ok: false }; }
+    if (!isItemInput(id)) {
+      // 明显是关键词：自动切到「淘宝搜索」并执行关键词搜索，同步输入框与高亮
+      setMode("tbk");
+      $("#tbk-kw").value = id;
+      const res = await getJSON("/api/tbk?kw=" + encodeURIComponent(id));
+      if (res.ok) renderTbk(res.data, keywordNotice(id)); else showError(res.error);
+      return res;
+    }
     const res = await getJSON("/api/item?id=" + encodeURIComponent(id));
     if (res.ok) renderItem(res.data); else showError(res.error);
     return res;
