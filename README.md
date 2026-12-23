@@ -182,8 +182,10 @@ kanjiax/
 ├── classroom.html         # 课堂演示页（单文件静态快照，双击即开）
 ├── build_snapshot_decisions.py # 从 Python 规则生成课堂快照的价格建议
 ├── price_history.py       # 淘宝单品到手价的 SQLite 记录
-├── collect_prices.py      # 每日价格采集脚本（读 watchlist.json 清单）
+├── collect_prices.py      # 每日价格采集脚本（手动清单 + 关键词自动发现）
 ├── watchlist.json         # 每日采集清单（规格/条件需人工核对）
+├── watchlist_auto.json    # 关键词自动发现的采集池（由采集脚本生成）
+├── collect_keywords.json  # 品类关键词配置（自动发现用）
 ├── web.py                 # 本地网页应用后端（实时查询，双击启动）
 ├── web.html               # 网页应用前端界面
 ├── 启动砍价侠.bat        # 双击一键启动网页应用
@@ -224,7 +226,7 @@ python -m unittest discover -s tests
 
 ## 每日采集
 
-`collect_prices.py` 读取 `watchlist.json` 清单，逐个调用淘宝联盟单品接口，把当日到手价写入本地 `price_history.sqlite3`，用于积累可比历史价（至少 3 天）。
+`collect_prices.py` 读取 `watchlist.json` 手动清单，并按 `collect_keywords.json` 的品类关键词自动发现热门商品、写入 `watchlist_auto.json`，二者并集逐个调用淘宝联盟单品接口，把当日到手价写入本地 `price_history.sqlite3`，用于积累可比历史价（至少 3 天）。
 
 ### GitHub Actions 归档
 
@@ -235,6 +237,16 @@ python -m unittest discover -s tests
 每次运行先从 `history/` 恢复近 30 天的报价，再将本次成功记录单独归档为北京时间命名的 JSON。仓库保留每个批次，SQLite 对同一商品和条件每天取最新报价。归档包含商品 ID、实际标题、平台、时间、标价、到手价、价格来源、促销、规格和优惠资格。清单和归档随仓库公开，只填写商品条件，避免写入个人信息。
 
 工作流先运行离线采集测试。淘宝返回空列表或错误码 `50001` 时，脚本会用原商品 ID 再查一次。两次都查不到会报告失败，候选商品只供人工核对。严格模式下部分失败也会标红，同时提交本次成功报价。整批失败时跳过提交。备份仅包含本次生成的报价文件，可在失败运行的 Artifacts 中下载。
+
+### 自动发现采集池
+
+带 `--archive-dir` 运行时（GitHub Actions 每日采集路径），采集前会先执行「发现阶段」：对 `collect_keywords.json` 里每个品类关键词调用一次物料搜索（`page_size=20`），用 `engine.filter_relevant_products` 过滤配件/周边等无关商品，再按 `analyze_search_results` 的划算分排序，取前 `limit` 个有有效券后价的商品，合并进 `watchlist_auto.json`。与 `watchlist.json` 和已有自动池按 `item_id` 去重，已存在条目保留原 ID 不改写，总量受 `--max-auto` 上限（默认 300 件）约束。任何关键词失败只记录日志并继续，不影响其它关键词与整次采集。
+
+`collect_keywords.json` 默认含 30 个常见选购品类（手机、耳机、蓝牙耳机、充电宝、数据线、智能手表、平板电脑、键盘、鼠标、显示器、保温杯、电动牙刷、剃须刀、吹风机、洗衣液、纸巾、洗发水、沐浴露、牙膏、面膜、零食、咖啡、茶叶、收纳箱、台灯、插座、雨伞、运动鞋、羽绒服、背包），每词默认 `limit` 6 件。理论单日最多新增 180 件（去重、过滤后通常更少），自动池总量不超过 300 件，手动维护的 28 件始终保留。
+
+自动池条目与手动清单结构兼容（`item_id` / `name` / `specification` / `eligibility`，另带 `source_keyword`），规格与优惠资格同样留空待人工核对；归档行字段与手动清单一致，含 `response_id`。自动池的变更由 Actions 与 `history/` 归档一起提交。
+
+**耗时估算（300 件）**：发现阶段 30 次搜索 + 采集阶段约 328 次单品查询（手动 28 + 自动池上限 300），合计约 360 次 API 调用。正常每次约 0.3~1 秒（含本地写库），合计约 3~6 分钟；无结果商品会延迟 1 秒复查一次，网络抖动触发 `net.py` 重试（每次最多重试 2 次、超时 15 秒）会拉长。综合估计约 5~15 分钟，最坏约 30 分钟，仍低于工作流 45 分钟超时。
 
 ### 填写 watchlist.json
 
@@ -259,10 +271,17 @@ python -m unittest discover -s tests
 ```bash
 python collect_prices.py --dry-run         # 只打印清单与核对状态，不联网、不写库
 python collect_prices.py                   # 采集清单内全部商品并记录价格
-python collect_prices.py --archive-dir history --strict  # 恢复归档、采集并保存成功报价
+python collect_prices.py --archive-dir history --strict  # 恢复归档、采集并保存成功报价（自动发现默认开启）
 python collect_prices.py --db 路径         # 指定数据库文件（测试用）
 python collect_prices.py --watchlist 路径  # 指定清单文件
+python collect_prices.py --discover        # 无条件启用关键词自动发现
+python collect_prices.py --no-discover     # 关闭自动发现（即使带 --archive-dir）
+python collect_prices.py --keywords 路径   # 指定品类关键词配置（默认 collect_keywords.json）
+python collect_prices.py --auto-watchlist 路径  # 指定自动采集池文件（默认 watchlist_auto.json）
+python collect_prices.py --max-auto 300    # 自动采集池总量上限
 ```
+
+自动发现在带 `--archive-dir` 时默认开启，可用 `--no-discover` 关闭；不带 `--archive-dir` 时默认关闭，可用 `--discover` 开启。`--dry-run --discover` 只校验关键词配置结构，不联网、不写库。
 
 单个商品查询失败会打印原因并继续采集其余商品，结束时汇总成功和失败数。清单为空或整批失败时返回非零退出码。默认模式允许部分成功，`--strict` 要求全部成功。
 

@@ -22,3 +22,25 @@ class ReferenceHistoryTest(unittest.TestCase):
         self.assertEqual(apply_reference_history(base, history, 37)["action"], "等")
         self.assertEqual(apply_reference_history(base, history, 17)["action"], "买")
         self.assertEqual(apply_reference_history(base, history[:2], 37), base)
+
+    def test_matches_by_item_id_or_response_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rows = [
+                {"item_id": "list-id", "response_id": "resp-id", "checkout_price": 10,
+                 "observed_at": "2026-12-20T10:00:00+08:00"},
+                {"item_id": "other-list", "response_id": "other-resp", "checkout_price": 20,
+                 "observed_at": "2026-12-21T10:00:00+08:00"},
+            ]
+            for index, row in enumerate(rows):
+                Path(folder, f"{index}.json").write_text(json.dumps([row]), encoding="utf-8")
+            today = date(2026, 12, 23)
+            # 查询 ID 命中归档行的 response_id
+            self.assertEqual([p["price"] for p in reference_history(folder, "resp-id", today=today)], [10])
+            # 清单 item_id + 另一个 response_id，两行都命中
+            self.assertEqual(
+                [p["price"] for p in reference_history(folder, "list-id", response_id="other-resp", today=today)],
+                [10, 20])
+            # 提供的 response_id 命中归档行的 item_id
+            self.assertEqual(
+                [p["price"] for p in reference_history(folder, "x", response_id="other-list", today=today)],
+                [20])

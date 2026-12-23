@@ -165,10 +165,18 @@ def restore_recent(directory, database):
                     _upsert(connection, observation)
 
 
-def reference_history(directory, item_id, *, today=None):
-    """从归档读取同一商品 ID 近 30 天的每日报价。未核对规格和优惠资格，只作参考。"""
+def reference_history(directory, item_id, *, response_id=None, today=None):
+    """从归档读取同一商品近 30 天的每日报价。未核对规格和优惠资格，只作参考。
+
+    商品动态 ID 每次可能不同，归档同时保存清单 item_id 与接口返回的
+    response_id。查询时任一 ID（清单 ID、搜索返回 ID 或历史 response_id）
+    命中归档行的 item_id 或 response_id 即视为同一商品，命中率最大化。
+    """
     today = today or datetime.now(CHINA_TIME).date()
     start = today - timedelta(days=29)
+    aliases = {item_id}
+    if response_id:
+        aliases.add(response_id)
     latest = {}
     for path in Path(directory).glob("*.json"):
         try:
@@ -176,7 +184,10 @@ def reference_history(directory, item_id, *, today=None):
                 observed = datetime.fromisoformat(row["observed_at"]).astimezone(CHINA_TIME)
                 price = read_price(row["checkout_price"])
                 day = observed.date()
-                if (row["item_id"] == item_id and price and start <= day <= today
+                matches = (row["item_id"] == item_id
+                           or (bool(response_id) and row["item_id"] == response_id)
+                           or row.get("response_id") in aliases)
+                if (matches and price and start <= day <= today
                         and (day not in latest or observed > latest[day][0])):
                     latest[day] = (observed, price)
         except (OSError, ValueError, KeyError, TypeError):

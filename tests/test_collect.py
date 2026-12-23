@@ -97,7 +97,7 @@ class CollectTests(unittest.TestCase):
             watchlist = [{**entry("old"), "name": "儿童牙刷 F2"}]
             Path("watchlist.json").write_text(json.dumps(watchlist), encoding="utf-8")
             Path("outputs").touch()
-            self.assertEqual(collect_prices.main(["--archive-dir", "history", "--strict"]), 1)
+            self.assertEqual(collect_prices.main(["--archive-dir", "history", "--strict", "--no-discover"]), 1)
             self.assertEqual(call.call_count, 2)
             search.assert_called_once_with("儿童牙刷", page_size=5)
             self.assertEqual(list(Path("history").glob("*.json")), [old])
@@ -137,7 +137,7 @@ class CollectTests(unittest.TestCase):
             Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
             with patch.object(collect_prices, "load_adapter", return_value=FakeAdapter()), \
                     patch("collect_prices.time.sleep"):
-                code = collect_prices.main(["--archive-dir", "history"])
+                code = collect_prices.main(["--archive-dir", "history", "--no-discover"])
             self.assertNotEqual(code, 0)
             self.assertFalse(Path("history").exists())
 
@@ -148,7 +148,7 @@ class CollectTests(unittest.TestCase):
             Path("watchlist.json").write_text(json.dumps([entry("a"), entry("b")]), encoding="utf-8")
             with patch.object(collect_prices, "load_adapter", return_value=adapter), \
                     patch.dict(os.environ, {"GITHUB_OUTPUT": "outputs"}):
-                code = collect_prices.main(["--archive-dir", "history", "--strict"])
+                code = collect_prices.main(["--archive-dir", "history", "--strict", "--no-discover"])
             self.assertNotEqual(code, 0)
             archive, = Path("history").glob("*.json")
             self.assertEqual(Path("outputs").read_text().strip(), f"archive_name={archive.name}")
@@ -175,7 +175,7 @@ class CollectTests(unittest.TestCase):
             adapter = FakeAdapter({"a": [product("a", coupon_price=80)]})
             with patch.object(collect_prices, "load_adapter", return_value=adapter), \
                     patch.dict(os.environ, {"GITHUB_OUTPUT": ""}):
-                code = collect_prices.main(["--archive-dir", "history", "--strict"])
+                code = collect_prices.main(["--archive-dir", "history", "--strict", "--no-discover"])
             self.assertEqual(code, 0)
             self.assertEqual(len(list(Path("history").glob("*.json"))), 2)
             for database in ["price_history.sqlite3", "fresh.sqlite3"]:

@@ -114,6 +114,32 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(failed["data"]["failed"], 1)
             self.assertEqual(failed["data"]["succeeded"], 0)
 
+    def test_api_item_passes_product_id_and_response_id_to_reference_history(self):
+        item_id = "A" * 20 + "-" + "B" * 12
+        product = {
+            "id": item_id,
+            "response_id": "reencoded-response-id",
+            "name": "测试商品",
+            "platform": "淘宝",
+            "price": 199,
+            "coupon_price": 129,
+            "price_source": "final_promotion_price",
+            "promotions": [],
+        }
+
+        class FakeItem:
+            def configured(self):
+                return True
+
+            def item_info(self, requested):
+                return [dict(product)]
+
+        with patch.object(TbkAdapter, "load", return_value=FakeItem()), \
+                patch("web.reference_history", return_value=[{"date": "2026-12-20", "price": 129}]) as ref:
+            result = web.api_item({"id": [item_id]})
+        self.assertTrue(result["ok"])
+        ref.assert_called_once_with(web.HISTORY_DIR, item_id, response_id="reencoded-response-id")
+
     def test_api_jd_uses_shared_decision(self):
         adapter = JdAdapter("k", "s")
         sample = [{

@@ -1,0 +1,212 @@
+"""关键词自动发现与自动池合并采集的离线单元测试（mock adapter，不联网）。"""
+
+import json
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import collect_prices
+from collect_prices import (discover_products, load_keywords, merge_auto_watchlist)
+
+
+@contextmanager
+def chdir(folder):
+    previous = Path.cwd()
+    os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def product(item_id, name=None, price=100, coupon_price=70):
+    return {
+        "id": item_id,
+        "name": name or item_id,
+        "platform": "淘宝",
+        "price": price,
+        "coupon_price": coupon_price,
+        "price_source": "final_promotion_price",
+        "promotions": [],
+    }
+
+
+def entry(item_id):
+    return {"item_id": item_id, "name": item_id, "specification": "", "eligibility": ""}
+
+
+def tb_product(item_id, name, price=100, coupon_price=70, category="", brand="",
+               volume=10, commission_rate=5):
+    return {
+        "id": item_id,
+        "name": name,
+        "category": category,
+        "brand": brand,
+        "platform": "淘宝",
+        "price": price,
+        "coupon_price": coupon_price,
+        "volume": volume,
+        "commission_rate": commission_rate,
+        "url": "",
+    }
+
+
+class FakeDiscoverAdapter:
+    """模拟适配器：按关键词返回搜索结果，按 ID 返回单品。"""
+
+    def __init__(self, search_results=None, items=None, search_errors=None):
+        self.search_results = search_results or {}
+        self.items = items or {}
+        self.search_errors = search_errors or {}
+        self.search_calls = []
+
+    def configured(self):
+        return True
+
+    def search(self, keyword, page_size=20):
+        self.search_calls.append(keyword)
+        if keyword in self.search_errors:
+            raise RuntimeError(self.search_errors[keyword])
+        return self.search_results.get(keyword, [])
+
+    def item_info(self, item_id):
+        return self.items.get(item_id, [])
+
+
+class DiscoverTests(unittest.TestCase):
+    def test_filters_accessories_and_takes_top_by_worth_score(self):
+        adapter = FakeDiscoverAdapter({"手机": [
+            tb_product("phone-a", "苹果 iPhone 15 手机", category="手机", price=100, coupon_price=80, volume=40),
+            tb_product("phone-b", "华为 Mate 60 手机", category="手机", price=100, coupon_price=70, volume=10),
+            tb_product("acc-1", "苹果手机贴膜", category="手机贴膜"),
+            tb_product("acc-2", "大容量移动电源", category="移动电源"),
+        ]})
+        added, summary = discover_products(adapter, [{"keyword": "手机", "limit": 1}], set())
+        self.assertEqual([row["item_id"] for row in added], ["phone-a"])
+        self.assertEqual(summary[0]["filtered"], 2)
+        self.assertEqual(summary[0]["added"], 1)
+
+    def test_dedup_skips_existing_ids(self):
+        adapter = FakeDiscoverAdapter({"手机": [
+            tb_product("phone-a", "苹果手机", category="手机", volume=40),
+            tb_product("phone-b", "华为手机", category="手机", volume=10),
+        ]})
+        added, _ = discover_products(adapter, [{"keyword": "手机", "limit": 5}], {"phone-a"})
+        self.assertEqual([row["item_id"] for row in added], ["phone-b"])
+
+    def test_keyword_failure_does_not_stop_other_keywords(self):
+        adapter = FakeDiscoverAdapter(
+            {"耳机": [tb_product("ear-a", "蓝牙耳机", category="耳机")]},
+            search_errors={"手机": "接口超时"},
+        )
+        added, summary = discover_products(
+            adapter, [{"keyword": "手机", "limit": 5}, {"keyword": "耳机", "limit": 5}], set())
+        self.assertEqual([row["item_id"] for row in added], ["ear-a"])
+        self.assertFalse(summary[0]["ok"])
+        self.assertTrue(summary[1]["ok"])
+
+    def test_keyword_without_results_is_not_a_failure(self):
+        adapter = FakeDiscoverAdapter({"手机": []})
+        added, summary = discover_products(adapter, [{"keyword": "手机", "limit": 5}], set())
+        self.assertEqual(added, [])
+        self.assertTrue(summary[0]["ok"])
+        self.assertEqual(summary[0]["found"], 0)
+
+    def test_merge_respects_cap_and_keeps_existing_entries(self):
+        existing = [{"item_id": "keep", "name": "旧条目", "specification": "",
+                     "eligibility": "", "source_keyword": "手机"}]
+        discovered = [{"item_id": "new-a", "name": "新A", "specification": "", "eligibility": ""},
+                      {"item_id": "new-b", "name": "新B", "specification": "", "eligibility": ""}]
+        merged = merge_auto_watchlist(existing, discovered, max_auto=2)
+        self.assertEqual([row["item_id"] for row in merged], ["keep", "new-a"])
+        self.assertEqual(merged[0]["source_keyword"], "手机")
+
+    def test_main_collects_manual_and_discovered_pool(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(
+                json.dumps([entry("manual-a")], ensure_ascii=False), encoding="utf-8")
+            Path("collect_keywords.json").write_text(
+                json.dumps([{"keyword": "手机", "limit": 2}], ensure_ascii=False), encoding="utf-8")
+            adapter = FakeDiscoverAdapter(
+                {"手机": [tb_product("auto-b", "手机B", category="手机"),
+                          tb_product("auto-c", "手机C", category="手机")]},
+                {"manual-a": [product("manual-a")],
+                 "auto-b": [product("auto-b")],
+                 "auto-c": [product("auto-c")]},
+            )
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history", "--strict"])
+            self.assertEqual(code, 0)
+            auto = json.loads(Path("watchlist_auto.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["item_id"] for row in auto], ["auto-b", "auto-c"])
+            archive, = Path("history").glob("*.json")
+            quotes = json.loads(archive.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(q["item_id"] for q in quotes), ["auto-b", "auto-c", "manual-a"])
+            self.assertTrue(all("response_id" in q for q in quotes))
+
+    def test_no_discover_still_collects_existing_auto_pool(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(
+                json.dumps([entry("manual-a")], ensure_ascii=False), encoding="utf-8")
+            Path("watchlist_auto.json").write_text(
+                json.dumps([{"item_id": "auto-b", "name": "自动商品", "specification": "",
+                             "eligibility": "", "source_keyword": "手机"}], ensure_ascii=False),
+                encoding="utf-8")
+            adapter = FakeDiscoverAdapter({}, {"manual-a": [product("manual-a")],
+                                               "auto-b": [product("auto-b")]})
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history", "--strict", "--no-discover"])
+            self.assertEqual(code, 0)
+            self.assertEqual(adapter.search_calls, [])
+            archive, = Path("history").glob("*.json")
+            quotes = json.loads(archive.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(q["item_id"] for q in quotes), ["auto-b", "manual-a"])
+
+    def test_discovery_off_without_archive_dir(self):
+        adapter = FakeDiscoverAdapter({"手机": [tb_product("auto-b", "手机B")]},
+                                      {"a": [product("a")]})
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--db", "prices.sqlite3"])
+            self.assertEqual(code, 0)
+            self.assertEqual(adapter.search_calls, [])
+
+    def test_dry_run_discover_validates_keywords_without_network(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
+            Path("collect_keywords.json").write_text(
+                json.dumps([{"keyword": "手机", "limit": 2}], ensure_ascii=False), encoding="utf-8")
+            with patch.object(collect_prices, "load_adapter",
+                              side_effect=AssertionError("dry-run 不应联网")):
+                code = collect_prices.main(["--dry-run", "--discover"])
+            self.assertEqual(code, 0)
+
+    def test_invalid_keywords_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
+            Path("collect_keywords.json").write_text('[{"limit": 2}]', encoding="utf-8")
+            code = collect_prices.main(["--dry-run", "--discover"])
+            self.assertEqual(code, 1)
+
+    def test_load_keywords_validates_structure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "keywords.json")
+            path.write_text(json.dumps([
+                {"keyword": "手机", "limit": 6},
+                {"keyword": "耳机"},
+            ]), encoding="utf-8")
+            keywords = load_keywords(path)
+            self.assertEqual(keywords, [{"keyword": "手机", "limit": 6},
+                                        {"keyword": "耳机", "limit": 6}])
+            path.write_text('[{"keyword": "手机", "limit": 0}]', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_keywords(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

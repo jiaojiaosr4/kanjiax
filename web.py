@@ -127,7 +127,8 @@ def api_item(query):
     if not products:
         return {"ok": False, "error": "淘宝联盟未返回此商品的推广数据"}
     product = products[0]
-    history = reference_history(HISTORY_DIR, item_id)
+    history = reference_history(HISTORY_DIR, product.get("id") or item_id,
+                                response_id=product.get("response_id"))
     decision = apply_reference_history(
         taobao_price_decision(product), history, product.get("coupon_price"))
     return {"ok": True, "data": {"product": product, "decision": decision,

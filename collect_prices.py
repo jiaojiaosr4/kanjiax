@@ -1,16 +1,24 @@
 # collect_prices.py
 # 砍价侠基础版 - 每日价格采集
 #
-# 从 watchlist.json 读取商品清单，逐个调用淘宝联盟单品接口查询到手价，
-# 写入本地 price_history.sqlite3，用于积累「可比历史价」（至少 3 天）。
+# 从 watchlist.json 读取手动维护的商品清单，并按 collect_keywords.json 的
+# 品类关键词自动发现热门商品、写入 watchlist_auto.json，二者并集逐个调用
+# 淘宝联盟单品接口查询到手价，写入本地 price_history.sqlite3，用于积累
+# 「可比历史价」（至少 3 天）。
 #
 # 用法：
 #   python collect_prices.py                    # 采集清单内全部商品并记录价格
 #   python collect_prices.py --dry-run          # 只打印清单与核对状态，不联网、不写库
+#   python collect_prices.py --archive-dir history --strict  # 恢复归档并采集
 #   python collect_prices.py --db 路径          # 指定数据库文件（测试用）
 #   python collect_prices.py --watchlist 路径   # 指定清单文件
+#   python collect_prices.py --discover         # 无条件启用关键词自动发现
+#   python collect_prices.py --no-discover      # 关闭自动发现（即使带 --archive-dir）
+#   python collect_prices.py --max-auto 300     # 自动采集池总量上限
 #
-# 本脚本不生成、不覆盖 report.html。
+# 自动发现在带 --archive-dir 时默认开启（GitHub Actions 每日采集路径），
+# 单次失败的关键词只记录日志并继续，不导致整次采集失败。本脚本不生成、
+# 不覆盖 report.html。
 
 import argparse
 import json
@@ -20,7 +28,13 @@ import time
 from pathlib import Path
 
 from adapter import TbkAdapter, TbkNoResults
-from price_history import archive_observations, make_observation, restore_recent, save_observation
+from engine import analyze_search_results, filter_relevant_products, read_price
+from price_history import (archive_observations, make_observation, restore_recent,
+                           save_observation, write_json_atomic)
+
+DEFAULT_KEYWORDS = "collect_keywords.json"
+DEFAULT_AUTO_WATCHLIST = "watchlist_auto.json"
+DEFAULT_MAX_AUTO = 300
 
 
 def load_watchlist(path):
@@ -50,6 +64,56 @@ def load_watchlist(path):
     return entries
 
 
+def load_auto_watchlist(path):
+    """读取 watchlist_auto.json，结构兼容 watchlist.json 且保留 source_keyword。"""
+    with Path(path).open(encoding="utf-8-sig") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise ValueError(f"{path} 必须是 JSON 数组")
+    entries = []
+    seen = set()
+    for position, raw in enumerate(data, 1):
+        if not isinstance(raw, dict) or not str(raw.get("item_id") or "").strip():
+            raise ValueError(f"第 {position} 项缺少商品 ID")
+        for field in ("specification", "eligibility"):
+            if not isinstance(raw.get(field, ""), str):
+                raise ValueError(f"第 {position} 项的 {field} 应为文本")
+        entry = {
+            "item_id": str(raw.get("item_id") or "").strip(),
+            "name": str(raw.get("name") or "").strip(),
+            "specification": str(raw.get("specification") or "").strip(),
+            "eligibility": str(raw.get("eligibility") or "").strip(),
+        }
+        keyword = str(raw.get("source_keyword") or "").strip()
+        if keyword:
+            entry["source_keyword"] = keyword
+        if entry["item_id"] in seen:
+            raise ValueError(f"第 {position} 项的商品 ID 重复")
+        seen.add(entry["item_id"])
+        entries.append(entry)
+    return entries
+
+
+def load_keywords(path):
+    """校验品类关键词配置结构：数组，每项含 keyword 与正整数 limit。"""
+    with Path(path).open(encoding="utf-8-sig") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise ValueError(f"{path} 必须是 JSON 数组")
+    keywords = []
+    for position, raw in enumerate(data, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"第 {position} 项必须是 JSON 对象")
+        keyword = str(raw.get("keyword") or "").strip()
+        if not keyword:
+            raise ValueError(f"第 {position} 项缺少 keyword")
+        limit = raw.get("limit", 6)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"第 {position} 项的 limit 应为正整数")
+        keywords.append({"keyword": keyword, "limit": limit})
+    return keywords
+
+
 def query_item(adapter, item_id):
     """只对无结果的单品复查一次，网络重试由 net.py 处理。"""
     try:
@@ -64,6 +128,71 @@ def query_item(adapter, item_id):
     if not products:
         raise TbkNoResults("淘宝联盟未返回此商品的推广数据")
     return products
+
+
+def discover_products(adapter, keywords, existing_ids):
+    """按关键词发现热门商品，返回 (新增条目列表, 每关键词汇总)。
+
+    对每个关键词：搜索 → 相关性过滤配件/无关商品 → 按划算分排序，
+    取前 limit 个有有效券后价的商品。任何关键词失败只记录并继续，
+    关键词无结果不算失败。
+    """
+    added = []
+    summary = []
+    seen = set(existing_ids)
+    for item in keywords:
+        keyword = item["keyword"]
+        limit = item["limit"]
+        try:
+            products = adapter.search(keyword, page_size=20)
+            kept, filtered = filter_relevant_products(keyword, products)
+            ranked = analyze_search_results(keyword, kept)["ranked"]
+        except TbkNoResults:
+            summary.append({"keyword": keyword, "ok": True, "found": 0, "added": 0})
+            print(f"发现阶段：关键词「{keyword}」暂无结果，跳过")
+            continue
+        except Exception as error:
+            summary.append({"keyword": keyword, "ok": False, "found": 0,
+                            "added": 0, "error": str(error)})
+            print(f"发现阶段：关键词「{keyword}」失败，继续其它关键词：{error}")
+            continue
+        chosen = 0
+        for row in ranked:
+            product = row["product"]
+            item_id = str(product.get("id") or "").strip()
+            if not item_id or read_price(product.get("coupon_price")) is None:
+                continue
+            if item_id in seen:
+                continue
+            added.append({
+                "item_id": item_id,
+                "name": str(product.get("name") or "").strip() or item_id,
+                "specification": "",
+                "eligibility": "",
+                "source_keyword": keyword,
+            })
+            seen.add(item_id)
+            chosen += 1
+            if chosen >= limit:
+                break
+        summary.append({"keyword": keyword, "ok": True, "found": len(kept),
+                        "filtered": filtered, "added": chosen})
+        print(f"发现阶段：关键词「{keyword}」保留 {len(kept)} 件（过滤 {filtered}），新增 {chosen} 件")
+    return added, summary
+
+
+def merge_auto_watchlist(existing, discovered, max_auto):
+    """把新发现合并进自动池：保留已有条目原 item_id，去重后按上限截断。"""
+    merged = [dict(entry) for entry in existing]
+    ids = {entry["item_id"] for entry in merged}
+    for entry in discovered:
+        if len(merged) >= max_auto:
+            break
+        if entry["item_id"] in ids:
+            continue
+        merged.append(entry)
+        ids.add(entry["item_id"])
+    return merged
 
 
 def collect(watchlist, adapter, database):
@@ -135,10 +264,22 @@ def main(argv=None):
     parser.add_argument("--watchlist", default="watchlist.json", metavar="路径", help="采集清单 JSON 文件")
     parser.add_argument("--archive-dir", type=Path, help="恢复近 30 天的归档，并保存本次成功报价")
     parser.add_argument("--strict", action="store_true", help="部分失败也以非零状态退出，保留成功报价")
+    parser.add_argument("--discover", action="store_true", help="启用关键词自动发现（即使未指定 --archive-dir）")
+    parser.add_argument("--no-discover", action="store_true", help="关闭关键词自动发现")
+    parser.add_argument("--keywords", default=DEFAULT_KEYWORDS, metavar="路径", help="品类关键词配置")
+    parser.add_argument("--auto-watchlist", default=DEFAULT_AUTO_WATCHLIST, metavar="路径", help="自动采集池 JSON 文件")
+    parser.add_argument("--max-auto", type=int, default=DEFAULT_MAX_AUTO, metavar="数量", help="自动采集池总量上限")
     args = parser.parse_args(argv)
+
+    if args.discover and args.no_discover:
+        print("--discover 与 --no-discover 不能同时使用", file=sys.stderr)
+        return 1
+    discover_enabled = args.discover or (bool(args.archive_dir) and not args.no_discover)
 
     try:
         watchlist = load_watchlist(args.watchlist)
+        auto_path = Path(args.auto_watchlist)
+        auto_watchlist = load_auto_watchlist(auto_path) if auto_path.is_file() else []
     except (OSError, ValueError) as error:
         print(f"读取清单失败：{error}", file=sys.stderr)
         return 1
@@ -146,11 +287,26 @@ def main(argv=None):
     if not watchlist:
         print("采集清单为空", file=sys.stderr)
         return 1
+
+    keywords = None
+    if discover_enabled:
+        try:
+            keywords = load_keywords(args.keywords)
+        except (OSError, ValueError) as error:
+            print(f"读取关键词配置失败：{error}", file=sys.stderr)
+            return 1
+
     if args.dry_run:
         print_dry_run(watchlist, args.watchlist)
         if any(bool(row["specification"]) != bool(row["eligibility"]) for row in watchlist):
             print("规格与优惠条件必须同时填写或同时留空", file=sys.stderr)
             return 1
+        if auto_watchlist:
+            print(f"[试运行] 自动采集池：{args.auto_watchlist}（共 {len(auto_watchlist)} 件，与手动清单去重后合并采集）")
+        if discover_enabled:
+            planned = sum(item["limit"] for item in keywords)
+            print(f"[试运行] 自动发现：{len(keywords)} 个关键词，计划最多新增 {planned} 件，"
+                  f"自动池上限 {args.max_auto} 件，现有自动池 {len(auto_watchlist)} 件")
         return 0
 
     adapter = load_adapter()
@@ -161,7 +317,23 @@ def main(argv=None):
 
     if args.archive_dir:
         restore_recent(args.archive_dir, args.db)
-    results = collect(watchlist, adapter, args.db)
+
+    manual_ids = {entry["item_id"] for entry in watchlist}
+    if discover_enabled:
+        auto_ids = {entry["item_id"] for entry in auto_watchlist}
+        previous_count = len(auto_watchlist)
+        discovered, _summary = discover_products(adapter, keywords, manual_ids | auto_ids)
+        auto_watchlist = merge_auto_watchlist(auto_watchlist, discovered, args.max_auto)
+        # 始终落盘，保证 watchlist_auto.json 存在并随归档一起提交；内容未变时 git 不会产生差异。
+        write_json_atomic(auto_path, auto_watchlist)
+        if len(auto_watchlist) != previous_count:
+            print(f"已更新自动采集池 {args.auto_watchlist}：{previous_count} → {len(auto_watchlist)} 件")
+
+    # 采集阶段始终取手动清单与自动池的并集；发现阶段只负责扩充自动池。
+    combined = list(watchlist)
+    combined.extend(entry for entry in auto_watchlist if entry["item_id"] not in manual_ids)
+
+    results = collect(combined, adapter, args.db)
     observations = [result["observation"] for result in results if result["ok"]]
     succeeded = len(observations)
     failed = len(results) - succeeded
