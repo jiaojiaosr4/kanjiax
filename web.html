@@ -287,6 +287,24 @@
     const color = ACTION_COLOR[d.action] || "#8A8A85";
     const img = fixImg(p.pict_url);
     const link = fixImg(p.url);
+    const hist = data.reference_history || [];
+    let historyHtml;
+    if (hist.length) {
+      historyHtml =
+        '<div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">' +
+        '<div style="font-size:14px;font-weight:600;margin-bottom:8px">历史到手价（每日采集归档）</div>' +
+        hist.map(h =>
+          '<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px">' +
+          '<span class="muted">' + esc(h.date) + "</span>" +
+          '<span class="price">' + yuan(h.price) + "</span></div>"
+        ).join("") +
+        '<div class="section-tip">每日采集归档，未核对规格与优惠资格，仅作参考。</div></div>';
+    } else {
+      historyHtml =
+        '<div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">' +
+        '<div style="font-size:14px;font-weight:600;margin-bottom:8px">历史到手价</div>' +
+        '<div class="muted" style="font-size:13px">暂无历史采集记录。</div></div>';
+    }
     const html =
       '<div class="card">' +
       '<div class="rec-head"><div><div class="rec-title">' + esc(p.name) + "</div>" +
@@ -302,7 +320,7 @@
       "</div>" +
       "<div>" + (img ? '<img class="item-img" src="' + esc(img) + '">' : "") +
       (link ? '<a class="item-link" href="' + esc(link) + '" target="_blank" rel="noopener">查看淘宝商品页 →</a>' : "") +
-      "</div></div></div>";
+      "</div></div>" + historyHtml + "</div>";
     $("#result").innerHTML = html;
   }
 
