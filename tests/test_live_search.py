@@ -61,12 +61,21 @@ class RelevanceFilterTests(unittest.TestCase):
             taobao_product("4", "硅胶手机保护套", category="手机保护套/壳"),
             taobao_product("5", "大容量移动电源", category="移动电源"),
             taobao_product("6", "穴位膏药贴", category="膏药贴（器械）"),
+            taobao_product("7", "适用小米13手机电池", category="手机电池"),
+            taobao_product("8", "适用苹果手机屏幕总成", category="手机屏幕"),
+            taobao_product("9", "65W氮化镓充电头", category="充电器"),
         ]
         result = analyze_search_results("手机", products, filter_relevance=True)
         kept_names = [row["name"] for row in result["ranked"]]
-        self.assertEqual(result["total"], 6)
-        self.assertEqual(result["filtered"], 4)
+        self.assertEqual(result["total"], 9)
+        self.assertEqual(result["filtered"], 7)
         self.assertEqual(kept_names, ["苹果 iPhone 15 手机", "华为 Mate 60 Pro 手机"])
+
+    def test_battery_keyword_keeps_battery_products(self):
+        products = [taobao_product("1", "适用小米13手机电池", category="手机电池")]
+        result = analyze_search_results("手机电池", products, filter_relevance=True)
+        self.assertEqual(result["filtered"], 0)
+        self.assertEqual(len(result["ranked"]), 1)
 
     def test_phone_case_keyword_keeps_case_products(self):
         products = [
