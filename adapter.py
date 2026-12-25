@@ -99,13 +99,29 @@ class TbkNoResults(RuntimeError):
     """淘宝联盟明确返回无结果，区别于权限、网络和数据格式错误。"""
 
 
+class TbkTransientError(RuntimeError):
+    """淘宝联盟内部/远程调用的瞬时错误，重试可能成功。"""
+
+
+# 淘宝联盟 code=15 下按语义归为「瞬时可重试」的 sub_code。
+# 只收录明确的内部/远程调用失败与超时类错误，避免把权限、参数、无结果等误判为可重试。
+TBK_TRANSIENT_SUB_CODES = frozenset({
+    "40001",  # 内部调用失败
+    "40002",  # 远程服务调用失败
+    "50002",  # 远程调用超时 / 服务繁忙
+})
+
+
 def _taobao_records(response, response_key, container_key, records_key):
     if "error_response" in mapping(response):
         error = mapping(response["error_response"])
         sub_code = str(error.get("sub_code", "")).strip()
+        code = str(error.get("code", "")).strip()
         message = f"淘宝联盟返回错误：code={error.get('code')} {sub_code} {error.get('sub_msg', '')}"
         if sub_code == "50001":
             raise TbkNoResults(message)
+        if code == "15" and sub_code in TBK_TRANSIENT_SUB_CODES:
+            raise TbkTransientError(message)
         raise RuntimeError(message)
     data = mapping(response).get(response_key)
     if not isinstance(data, dict):

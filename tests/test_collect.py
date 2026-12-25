@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import collect_prices
-from adapter import TbkAdapter
+from adapter import TbkAdapter, TbkNoResults, TbkTransientError
 from price_history import CHINA_TIME, archive_observations, make_observation, record_price, restore_recent
 
 
@@ -57,6 +57,21 @@ class FakeAdapter:
         return self.products.get(item_id, [])
 
 
+class ScriptedItemAdapter:
+    """按脚本顺序返回商品或抛异常，用于测试瞬时错误重试。"""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = 0
+
+    def item_info(self, item_id):
+        self.calls += 1
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
 class CollectTests(unittest.TestCase):
     def test_permission_error_is_not_retried_as_empty_result(self):
         adapter = TbkAdapter("test", "test", "1")
@@ -67,6 +82,58 @@ class CollectTests(unittest.TestCase):
                 collect_prices.query_item(adapter, "12345")
             call.assert_called_once()
             sleep.assert_not_called()
+
+    def test_transient_error_once_then_success(self):
+        message = "淘宝联盟返回错误：code=15 40001 内部调用失败"
+        adapter = ScriptedItemAdapter([
+            TbkTransientError(message),
+            [product("a")],
+        ])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()), \
+                patch("collect_prices.time.sleep") as sleep:
+            results = collect_prices.collect([entry("a")], adapter, Path(folder, "db.sqlite3"))
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(adapter.calls, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_persistent_transient_error_retries_then_fails_with_message(self):
+        message = "淘宝联盟返回错误：code=15 40001 内部调用失败"
+        adapter = ScriptedItemAdapter([TbkTransientError(message) for _ in range(3)])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()), \
+                patch("collect_prices.time.sleep") as sleep:
+            results = collect_prices.collect([entry("a")], adapter, Path(folder, "db.sqlite3"))
+        self.assertFalse(results[0]["ok"])
+        self.assertEqual(results[0]["error"], message)
+        self.assertEqual(adapter.calls, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+
+    def test_no_results_subcode_uses_one_second_recheck(self):
+        adapter = ScriptedItemAdapter([TbkNoResults("无结果"), [product("a")]])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()), \
+                patch("collect_prices.time.sleep") as sleep:
+            results = collect_prices.collect([entry("a")], adapter, Path(folder, "db.sqlite3"))
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(adapter.calls, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_transient_subcodes_are_classified_separately(self):
+        adapter = TbkAdapter("test", "test", "1")
+
+        def raised_type(payload):
+            with patch.object(adapter, "_call", return_value=payload):
+                with self.assertRaises(RuntimeError) as caught:
+                    adapter.item_info("12345")
+            return type(caught.exception)
+
+        for sub_code in ("40001", "40002", "50002"):
+            payload = {"error_response": {"code": 15, "sub_code": sub_code, "sub_msg": "瞬时错误"}}
+            self.assertIs(raised_type(payload), TbkTransientError)
+        no_result = {"error_response": {"code": 15, "sub_code": "50001", "sub_msg": "暂无商品"}}
+        self.assertIs(raised_type(no_result), TbkNoResults)
+        unknown = {"error_response": {"code": 15, "sub_code": "12345", "sub_msg": "未知"}}
+        self.assertIs(raised_type(unknown), RuntimeError)
+        denied = {"error_response": {"code": 11, "sub_code": "permission-denied", "sub_msg": "无权限"}}
+        self.assertIs(raised_type(denied), RuntimeError)
 
     def test_recheck_no_result_then_record_rotated_id(self):
         requested = "xWbeg99sktqad9x5yOiQbxsAt9-djGP3KNH0Pkr4wRvHW3"

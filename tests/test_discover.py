@@ -207,6 +207,27 @@ class DiscoverTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_keywords(path)
 
+    def test_discover_retries_transient_search_error(self):
+        from types import SimpleNamespace
+
+        from adapter import TbkTransientError
+
+        calls = []
+
+        def search(keyword, page_size=20):
+            calls.append(keyword)
+            if len(calls) == 1:
+                raise TbkTransientError("淘宝联盟返回错误：code=15 40001 内部调用失败")
+            return [tb_product("phone-a", "苹果手机", category="手机", volume=40)]
+
+        adapter = SimpleNamespace(search=search)
+        with patch("collect_prices.time.sleep") as sleep, redirect_stdout(StringIO()):
+            added, summary = discover_products(adapter, [{"keyword": "手机", "limit": 5}], set())
+        self.assertEqual([row["item_id"] for row in added], ["phone-a"])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(summary[0]["ok"])
+        sleep.assert_called_once_with(2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-from adapter import TbkAdapter, TbkNoResults
+from adapter import TbkAdapter, TbkNoResults, TbkTransientError
 from engine import analyze_search_results, filter_relevant_products, read_price
 from price_history import (archive_observations, make_observation, restore_recent,
                            save_observation, write_json_atomic)
@@ -35,6 +35,10 @@ from price_history import (archive_observations, make_observation, restore_recen
 DEFAULT_KEYWORDS = "collect_keywords.json"
 DEFAULT_AUTO_WATCHLIST = "watchlist_auto.json"
 DEFAULT_MAX_AUTO = 300
+
+# 瞬时错误重试：总尝试 3 次，前两次失败后分别等待 2 秒、5 秒。
+TRANSIENT_RETRY_ATTEMPTS = 3
+TRANSIENT_RETRY_DELAYS = (2, 5)
 
 
 def load_watchlist(path):
@@ -114,17 +118,31 @@ def load_keywords(path):
     return keywords
 
 
+def call_with_transient_retry(call, label):
+    """瞬时错误有限重试：总尝试 3 次，间隔 2 秒、5 秒；仍失败抛最后一次错误。"""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return call()
+        except TbkTransientError as error:
+            if attempt >= TRANSIENT_RETRY_ATTEMPTS:
+                raise error
+            time.sleep(TRANSIENT_RETRY_DELAYS[attempt - 1])
+            print(f"{label} 接口瞬时错误，第 {attempt} 次重试：{error}")
+
+
 def query_item(adapter, item_id):
-    """只对无结果的单品复查一次，网络重试由 net.py 处理。"""
+    """瞬时错误有限重试；无结果按原逻辑 1 秒后复查一次。"""
     try:
-        products = adapter.item_info(item_id)
+        products = call_with_transient_retry(lambda: adapter.item_info(item_id), f"商品 {item_id}")
         if products:
             return products
     except TbkNoResults:
         pass
     print(f"商品 {item_id} 暂无结果，稍后复查一次")
     time.sleep(1)
-    products = adapter.item_info(item_id)
+    products = call_with_transient_retry(lambda: adapter.item_info(item_id), f"商品 {item_id}")
     if not products:
         raise TbkNoResults("淘宝联盟未返回此商品的推广数据")
     return products
@@ -144,7 +162,8 @@ def discover_products(adapter, keywords, existing_ids):
         keyword = item["keyword"]
         limit = item["limit"]
         try:
-            products = adapter.search(keyword, page_size=20)
+            products = call_with_transient_retry(
+                lambda: adapter.search(keyword, page_size=20), f"关键词「{keyword}」")
             kept, filtered = filter_relevant_products(keyword, products)
             ranked = analyze_search_results(keyword, kept)["ranked"]
         except TbkNoResults:
