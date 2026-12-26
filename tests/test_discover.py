@@ -228,6 +228,104 @@ class DiscoverTests(unittest.TestCase):
         self.assertTrue(summary[0]["ok"])
         sleep.assert_called_once_with(2)
 
+    def test_default_max_auto_and_keywords_support_1000_scale(self):
+        self.assertEqual(collect_prices.DEFAULT_MAX_AUTO, 1000)
+        repo_keywords = Path(__file__).resolve().parent.parent / "collect_keywords.json"
+        keywords = load_keywords(repo_keywords)
+        names = [item["keyword"] for item in keywords]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertGreaterEqual(sum(item["limit"] for item in keywords), 1000)
+
+    def test_discover_stops_early_when_max_total_reached(self):
+        adapter = FakeDiscoverAdapter({
+            "手机": [
+                tb_product("p1", "手机1", category="手机"),
+                tb_product("p2", "手机2", category="手机"),
+                tb_product("p3", "手机3", category="手机"),
+            ],
+            "耳机": [tb_product("e1", "耳机1", category="耳机")],
+        })
+        with redirect_stdout(StringIO()):
+            added, summary = discover_products(
+                adapter,
+                [{"keyword": "手机", "limit": 5}, {"keyword": "耳机", "limit": 5}],
+                set(),
+                max_total=2,
+            )
+        self.assertEqual(len(added), 2)
+        self.assertEqual(adapter.search_calls, ["手机"])
+        self.assertEqual(len(summary), 1)
+
+    def test_main_skips_discovery_when_auto_pool_already_full(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("manual-a")]), encoding="utf-8")
+            Path("watchlist_auto.json").write_text(
+                json.dumps([entry("auto-1"), entry("auto-2")]), encoding="utf-8")
+            Path("collect_keywords.json").write_text(
+                json.dumps([{"keyword": "手机", "limit": 5}], ensure_ascii=False), encoding="utf-8")
+            adapter = FakeDiscoverAdapter(
+                {"手机": [tb_product("auto-3", "手机3", category="手机")]},
+                {"manual-a": [product("manual-a")],
+                 "auto-1": [product("auto-1")],
+                 "auto-2": [product("auto-2")]},
+            )
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history", "--strict", "--max-auto", "2"])
+            self.assertEqual(code, 0)
+            self.assertEqual(adapter.search_calls, [])
+            archive, = Path("history").glob("*.json")
+            quotes = json.loads(archive.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(q["item_id"] for q in quotes), ["auto-1", "auto-2", "manual-a"])
+
+    def test_thousand_item_cap_dedup_and_single_failure_tolerance(self):
+        keywords = [{"keyword": f"品类{i}", "limit": 10} for i in range(101)]
+        search_results = {}
+        items = {"manual-0": [product("manual-0")]}
+        for i, item in enumerate(keywords):
+            kw = item["keyword"]
+            rows = []
+            if i == 0:
+                rows.append(tb_product("manual-0", f"{kw} 手动重复", category=kw))
+                rows.append(tb_product("dup-shared", f"{kw} 跨词重复", category=kw))
+            elif i == 1:
+                rows.append(tb_product("dup-shared", f"{kw} 跨词重复", category=kw))
+            for j in range(10):
+                item_id = f"auto-{i}-{j}"
+                rows.append(tb_product(item_id, f"{kw} 商品{j}", category=kw))
+                if item_id != "auto-0-0":
+                    items[item_id] = [product(item_id)]
+            search_results[kw] = rows
+        items["dup-shared"] = [product("dup-shared")]
+
+        adapter = FakeDiscoverAdapter(search_results, items)
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), \
+                redirect_stdout(StringIO()), patch("collect_prices.time.sleep"):
+            Path("watchlist.json").write_text(json.dumps([entry("manual-0")]), encoding="utf-8")
+            Path("collect_keywords.json").write_text(
+                json.dumps(keywords, ensure_ascii=False), encoding="utf-8")
+            with patch.object(collect_prices, "load_adapter", return_value=adapter):
+                code = collect_prices.main(["--archive-dir", "history"])
+            self.assertEqual(code, 0)
+            auto = json.loads(Path("watchlist_auto.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(auto), 1000)
+            self.assertEqual(len({row["item_id"] for row in auto}), 1000)
+            self.assertNotIn("manual-0", {row["item_id"] for row in auto})
+            # 达到 1000 件上限后提前停止，不会无谓搜索最后一个关键词（品类100）；
+            # 第 101 次搜索来自单品 auto-0-0（名称「品类0 商品0」）无结果后的替换候选查询
+            self.assertEqual(adapter.search_calls[:100], [f"品类{i}" for i in range(100)])
+            self.assertEqual(adapter.search_calls[100:], ["品类0"])
+            self.assertNotIn("品类100", adapter.search_calls)
+            archive, = Path("history").glob("*.json")
+            quotes = json.loads(archive.read_text(encoding="utf-8"))
+            # 手动 1 + 自动 1000 - 单品失败 auto-0-0 (1) = 1000 条成功归档
+            self.assertEqual(len(quotes), 1000)
+
+    def test_negative_max_auto_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder), redirect_stdout(StringIO()):
+            Path("watchlist.json").write_text(json.dumps([entry("a")]), encoding="utf-8")
+            code = collect_prices.main(["--dry-run", "--max-auto", "-1"])
+            self.assertEqual(code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
