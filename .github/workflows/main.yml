@@ -58,7 +58,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- history watchlist_auto.json
+          git add -A -- ':(glob)history/*.json' watchlist_auto.json
           if git diff --cached --quiet; then
             echo "::error::本次没有生成价格归档"
             exit 1
