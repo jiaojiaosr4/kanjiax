@@ -14,7 +14,7 @@
 #   python collect_prices.py --watchlist 路径   # 指定清单文件
 #   python collect_prices.py --discover         # 无条件启用关键词自动发现
 #   python collect_prices.py --no-discover      # 关闭自动发现（即使带 --archive-dir）
-#   python collect_prices.py --max-auto 300     # 自动采集池总量上限
+#   python collect_prices.py --max-auto 1000    # 自动采集池总量上限
 #
 # 自动发现在带 --archive-dir 时默认开启（GitHub Actions 每日采集路径），
 # 单次失败的关键词只记录日志并继续，不导致整次采集失败。本脚本不生成、
@@ -25,16 +25,18 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from adapter import TbkAdapter, TbkNoResults, TbkTransientError
 from engine import analyze_search_results, filter_relevant_products, read_price
-from price_history import (archive_observations, make_observation, restore_recent,
-                           save_observation, write_json_atomic)
+from price_history import (CHINA_TIME, archive_date_prefix, archive_observations,
+                           make_observation, restore_recent, save_observation,
+                           write_json_atomic)
 
 DEFAULT_KEYWORDS = "collect_keywords.json"
 DEFAULT_AUTO_WATCHLIST = "watchlist_auto.json"
-DEFAULT_MAX_AUTO = 300
+DEFAULT_MAX_AUTO = 1000
 
 # 瞬时错误重试：总尝试 3 次，前两次失败后分别等待 2 秒、5 秒。
 TRANSIENT_RETRY_ATTEMPTS = 3
@@ -148,17 +150,19 @@ def query_item(adapter, item_id):
     return products
 
 
-def discover_products(adapter, keywords, existing_ids):
+def discover_products(adapter, keywords, existing_ids, *, max_total=None):
     """按关键词发现热门商品，返回 (新增条目列表, 每关键词汇总)。
 
     对每个关键词：搜索 → 相关性过滤配件/无关商品 → 按划算分排序，
     取前 limit 个有有效券后价的商品。任何关键词失败只记录并继续，
-    关键词无结果不算失败。
+    关键词无结果不算失败。指定 max_total 时，新增达到上限即停止后续搜索。
     """
     added = []
     summary = []
     seen = set(existing_ids)
     for item in keywords:
+        if max_total is not None and len(added) >= max_total:
+            break
         keyword = item["keyword"]
         limit = item["limit"]
         try:
@@ -177,6 +181,8 @@ def discover_products(adapter, keywords, existing_ids):
             continue
         chosen = 0
         for row in ranked:
+            if max_total is not None and len(added) >= max_total:
+                break
             product = row["product"]
             item_id = str(product.get("id") or "").strip()
             if not item_id or read_price(product.get("coupon_price")) is None:
@@ -212,6 +218,43 @@ def merge_auto_watchlist(existing, discovered, max_auto):
         merged.append(entry)
         ids.add(entry["item_id"])
     return merged
+
+
+def prune_old_archives(history_dir, today=None, retention_days=30, dry_run=False):
+    """删除早于 today - (retention_days - 1) 天的归档，保留含 today 的最近 retention_days 天。
+
+    只按文件名里的北京时间日期前缀（如 2026-12-25T151037-224072.json → 2026-12-25）
+    判断新旧；无法解析日期前缀的文件不删并打印提示。dry_run=True 时只打印将要
+    删除的文件、不真正删除。返回 (删除数, 无法解析日期数)。
+    """
+    if isinstance(retention_days, bool) or retention_days < 1:
+        raise ValueError("retention_days 必须为正整数")
+    directory = Path(history_dir)
+    if not directory.is_dir():
+        return 0, 0
+    today = today or datetime.now(CHINA_TIME).date()
+    cutoff = today - timedelta(days=retention_days - 1)
+    deleted = 0
+    unrecognized = 0
+    for path in sorted(directory.glob("*.json")):
+        prefix = archive_date_prefix(path.name)
+        if prefix is None:
+            unrecognized += 1
+            print(f"无法解析归档日期，保留：{path.name}")
+            continue
+        if prefix < cutoff:
+            if dry_run:
+                print(f"[试运行] 将清理过期归档 {path.name}")
+            else:
+                path.unlink()
+                print(f"清理过期归档 {path.name}")
+            deleted += 1
+    if deleted or unrecognized:
+        summary = f"归档清理：删除 {deleted} 个过期文件，保留最近 {retention_days} 天"
+        if unrecognized:
+            summary += f"，{unrecognized} 个文件无法解析日期已保留"
+        print(summary)
+    return deleted, unrecognized
 
 
 def collect(watchlist, adapter, database):
@@ -293,6 +336,9 @@ def main(argv=None):
     if args.discover and args.no_discover:
         print("--discover 与 --no-discover 不能同时使用", file=sys.stderr)
         return 1
+    if args.max_auto < 0:
+        print("--max-auto 不能为负数", file=sys.stderr)
+        return 1
     discover_enabled = args.discover or (bool(args.archive_dir) and not args.no_discover)
 
     try:
@@ -324,8 +370,10 @@ def main(argv=None):
             print(f"[试运行] 自动采集池：{args.auto_watchlist}（共 {len(auto_watchlist)} 件，与手动清单去重后合并采集）")
         if discover_enabled:
             planned = sum(item["limit"] for item in keywords)
+            remaining = max(0, args.max_auto - len(auto_watchlist))
             print(f"[试运行] 自动发现：{len(keywords)} 个关键词，计划最多新增 {planned} 件，"
-                  f"自动池上限 {args.max_auto} 件，现有自动池 {len(auto_watchlist)} 件")
+                  f"自动池上限 {args.max_auto} 件，现有自动池 {len(auto_watchlist)} 件，"
+                  f"距上限还需 {remaining} 件")
         return 0
 
     adapter = load_adapter()
@@ -339,14 +387,19 @@ def main(argv=None):
 
     manual_ids = {entry["item_id"] for entry in watchlist}
     if discover_enabled:
-        auto_ids = {entry["item_id"] for entry in auto_watchlist}
-        previous_count = len(auto_watchlist)
-        discovered, _summary = discover_products(adapter, keywords, manual_ids | auto_ids)
-        auto_watchlist = merge_auto_watchlist(auto_watchlist, discovered, args.max_auto)
-        # 始终落盘，保证 watchlist_auto.json 存在并随归档一起提交；内容未变时 git 不会产生差异。
-        write_json_atomic(auto_path, auto_watchlist)
-        if len(auto_watchlist) != previous_count:
-            print(f"已更新自动采集池 {args.auto_watchlist}：{previous_count} → {len(auto_watchlist)} 件")
+        remaining = max(0, args.max_auto - len(auto_watchlist))
+        if remaining == 0:
+            print(f"自动采集池已达上限 {args.max_auto} 件（现有 {len(auto_watchlist)} 件），跳过发现阶段")
+        else:
+            auto_ids = {entry["item_id"] for entry in auto_watchlist}
+            previous_count = len(auto_watchlist)
+            discovered, _summary = discover_products(
+                adapter, keywords, manual_ids | auto_ids, max_total=remaining)
+            auto_watchlist = merge_auto_watchlist(auto_watchlist, discovered, args.max_auto)
+            # 始终落盘，保证 watchlist_auto.json 存在并随归档一起提交；内容未变时 git 不会产生差异。
+            write_json_atomic(auto_path, auto_watchlist)
+            if len(auto_watchlist) != previous_count:
+                print(f"已更新自动采集池 {args.auto_watchlist}：{previous_count} → {len(auto_watchlist)} 件")
 
     # 采集阶段始终取手动清单与自动池的并集；发现阶段只负责扩充自动池。
     combined = list(watchlist)
@@ -362,6 +415,9 @@ def main(argv=None):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 print(f"archive_name={path.name}", file=output)
         print(f"已归档 {succeeded} 件至 {path}")
+        # 本次归档已写出（无论是否部分失败），清理 30 天前的过期归档；
+        # 本次新归档是今天，日期前缀必然落在保留窗口内，不会被误删。
+        prune_old_archives(args.archive_dir)
     print(f"采集完成：成功 {succeeded} 件，失败 {failed} 件")
     if args.archive_dir and failed:
         suggest_replacements(results, adapter)

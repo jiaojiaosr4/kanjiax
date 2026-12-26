@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -140,6 +140,17 @@ def write_json_atomic(target, data):
         temporary.unlink(missing_ok=True)
 
 
+def archive_date_prefix(name):
+    """从归档文件名解析北京时间日期前缀（如 2026-12-25T151037-224072.json → 2026-12-25）。
+
+    无法解析时返回 None，由调用方决定如何处理（清理时保留、读取时照旧读取）。
+    """
+    try:
+        return date.fromisoformat(Path(name).stem.split("T", 1)[0])
+    except (ValueError, IndexError):
+        return None
+
+
 def archive_observations(directory, observations):
     """每批成功报价写入独立的 JSON，重跑时保留之前的批次。"""
     directory = Path(directory)
@@ -179,6 +190,9 @@ def reference_history(directory, item_id, *, response_id=None, today=None):
         aliases.add(response_id)
     latest = {}
     for path in Path(directory).glob("*.json"):
+        prefix = archive_date_prefix(path.name)
+        if prefix is not None and prefix < start:
+            continue  # 文件名日期前缀早于 30 天窗口，整批跳过；解析不了的文件照旧读取
         try:
             for row in json.loads(path.read_text(encoding="utf-8")):
                 observed = datetime.fromisoformat(row["observed_at"]).astimezone(CHINA_TIME)

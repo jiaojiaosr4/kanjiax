@@ -25,7 +25,7 @@ jobs:
   crawl:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
@@ -39,7 +39,7 @@ jobs:
 
       - name: 校验采集清单
         run: |
-          python -m unittest discover -s tests -p test_collect.py
+          python -m unittest discover -s tests
           python collect_prices.py --dry-run --discover
 
       - name: 采集并归档淘宝报价
@@ -58,7 +58,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- "history/$ARCHIVE_NAME" watchlist_auto.json
+          git add -A -- ':(glob)history/*.json' watchlist_auto.json
           if git diff --cached --quiet; then
             echo "::error::本次没有生成价格归档"
             exit 1
